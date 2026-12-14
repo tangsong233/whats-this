@@ -3,6 +3,7 @@ from html.parser import HTMLParser
 from contextlib import contextmanager
 from io import BytesIO
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import re
 from pathlib import Path
@@ -19,6 +20,7 @@ from test_psd2live_mcp import service
 from test_qa import pose
 from test_split_pipeline import OfflineClient
 from wt_live2d.cli import main
+from wt_live2d.panel import launcher
 from wt_live2d.panel.jobs import PanelState
 from wt_live2d.panel.server import create_panel_server
 
@@ -75,6 +77,113 @@ def run(api, action, expected="completed", **options):
     pytest.fail("job timed out")
 
 
+def test_launcher_reuses_panel(panel, monkeypatch):
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("no_proxy", "invalid")
+    opened = []
+    assert launcher.launch_studio(port=panel.base_url.port, open_browser=opened.append,
+                                  server_factory=lambda *a, **kw: pytest.fail("duplicate bind")) == 0
+    assert opened == [str(panel.base_url).rstrip("/") + "/"]
+
+
+def test_launcher_foreign_listener(workspace):
+    requests = []
+
+    class Foreign(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'["projects_root"]')
+
+    errors = []
+    root = workspace / "nested" / "projects"
+    with HTTPServer(("127.0.0.1", 0), Foreign) as other:
+        thread = Thread(target=other.serve_forever, args=(0.02,))
+        thread.start()
+        try:
+            for _ in range(2):
+                assert launcher.launch_studio(port=other.server_port, projects_root=root,
+                                              notify_error=errors.append, open_browser=pytest.fail) == 1
+        finally:
+            other.shutdown()
+            thread.join(2)
+    assert requests == ["/api/health"] * 4
+    raw = (root.parent / "panel_launcher.log").read_bytes()
+    assert raw.startswith(b"[") and b"\r" not in raw
+    lines = raw.decode("utf-8").splitlines()
+    assert len(lines) == len(errors) == 2
+    for line, error in zip(lines, errors):
+        assert str(other.server_port) in error and line.endswith("+08:00] " + error)
+
+
+def test_launcher_bind_race(monkeypatch):
+    results = iter([False, True])
+    monkeypatch.setattr(launcher, "panel_healthy", lambda host, port: next(results))
+
+    def occupied(host, port, *, projects_root):
+        raise OSError("occupied")
+
+    opened = []
+    assert launcher.launch_studio(server_factory=occupied, open_browser=opened.append,
+                                  notify_error=pytest.fail) == 0
+    assert opened == ["http://127.0.0.1:8780/"]
+
+
+def test_launcher_and_shutdown(workspace):
+    opened = Event()
+    urls, results, servers = [], [], []
+
+    def factory(*args, **kwargs):
+        servers.append(create_panel_server(*args, **kwargs))
+        return servers[0]
+
+    def browser(url):
+        urls.append(url)
+        opened.set()
+
+    def launch():
+        results.append(launcher.launch_studio(port=0, projects_root=workspace / "projects",
+                                              server_factory=factory, open_browser=browser))
+
+    thread = Thread(target=launch, daemon=True)
+    thread.start()
+    assert opened.wait(5)
+    server = servers[0]
+    try:
+        assert urls == [f"http://127.0.0.1:{server.server_port}/"]
+        with httpx.Client(base_url=urls[0], trust_env=False) as api:
+            assert api.post("/api/shutdown").status_code == 403
+            api.headers["X-WT-Panel"] = "1"
+            assert api.post("/api/shutdown", headers={"Origin": "null"}).status_code == 403
+            assert not server.state.stopping
+            with api.stream("GET", "/api/events") as stream:
+                lines = stream.iter_lines()
+                assert next(lines) == "event: snapshot"
+                response = api.post("/api/shutdown", json={})
+                assert response.status_code == 200 and response.json() == {"stopping": True}
+                list(lines)  # SSE must reach EOF without a client disconnect.
+        thread.join(3)
+        assert not thread.is_alive() and results == [0]
+        assert server.state.stopping and server.fileno() == -1
+    finally:
+        if thread.is_alive():
+            server.shutdown()
+            thread.join(2)
+
+
+def test_launcher_assets():
+    tools = Path(__file__).resolve().parents[1] / "tools"
+    entry = tools / "launch_panel.pyw"
+    compile(entry.read_bytes(), str(entry), "exec")
+    with Image.open(tools / "wt_live2d_studio.ico") as icon:
+        assert icon.format == "ICO"
+        sizes = {(n, n) for n in (16, 32, 48, 64, 128, 256)}
+        assert sizes <= icon.ico.sizes()
+        for size in sizes:
+            assert icon.ico.getimage(size).size == size
+
+
 def test_studio_shell(panel):
     with pytest.raises(SystemExit) as result:
         main(["panel", "--help"])
@@ -108,8 +217,11 @@ def test_studio_shell(panel):
                 assert fields.get("aria-selected") == ("false" if tabs else "true")
                 tabs.append(fields["aria-controls"])
             if tag == "button":
+                if fields.get("id") == "shutdown":
+                    assert self.form == "config" and fields.get("type") == "button"
                 submit = fields.get("id") == "run" or (
                     self.form in {"newForm", "config"} and "data-close" not in fields and "aria-pressed" not in fields
+                    and fields.get("id") != "shutdown"
                 )
                 assert fields.get("type") == ("submit" if submit else "button")
             assert not any(k.startswith("on") or k == "style" for k in fields)
@@ -119,6 +231,7 @@ def test_studio_shell(panel):
                 assert fields["closedby"] == "any" and "aria-modal" not in fields
 
     Elements().feed(panel.get("/").text)
+    assert "shutdown" in ids
     assert len(set(ids)) == len(ids)
     assert len(tabs) == 5 and set(tabs) <= set(ids)
     css = panel.get("/static/styles.css").text
@@ -252,6 +365,7 @@ def test_exclusive_and_sse(workspace):
         try:
             job = api.post(PROJECT + "/jobs", json=dict(action="split", layer_ids=[key]))
             assert job.status_code == 202 and busy.wait(4)
+            assert api.post("/api/shutdown").status_code == 409
             assert response.readline() == b"event: job_update\n"
             assert json.loads(response.readline()[6:])["job_id"] == job.json()["job_id"]
             assert api.post(PROJECT + "/jobs", json={"action": "plan"}).status_code == 409

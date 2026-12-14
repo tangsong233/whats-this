@@ -9,7 +9,7 @@ from queue import Empty
 import re
 import shutil
 import sys
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Thread
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 from uuid import uuid4
 
@@ -31,6 +31,8 @@ class TooLarge(ValueError):
 
 
 class PanelServer(ThreadingHTTPServer):
+    # Windows SO_REUSEADDR can bind over another live listener.
+    allow_reuse_address = sys.platform != "win32"
     thumbnails = BoundedSemaphore(2)
 
     def shutdown(self):
@@ -201,6 +203,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.file(STATIC / "index.html")
         if method == "GET" and path in ("/static/app.js", "/static/styles.css"):
             return self.file(STATIC / path.split("/")[-1])
+        if route == ("POST", "/api/shutdown"):
+            with state.lock:
+                state.idle()
+                state.stop()
+            try:
+                self.respond({"stopping": True})
+                self.wfile.flush()
+            finally:
+                Thread(target=self.server.shutdown, daemon=True).start()
+            return
         if route == ("GET", "/api/health"):
             with state.lock:
                 return self.respond(dict(python=sys.version.split()[0], node=bool(shutil.which("node")),

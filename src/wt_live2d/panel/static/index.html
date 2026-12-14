@@ -151,7 +151,10 @@
     <label>PSD2Live 本机 MCP 地址<input name="psd2live_endpoint" type="url" required></label>
     <label for="token">MCP 令牌</label><div class="secret"><input type="password" id="token" name="psd2live_token" autocomplete="new-password"><button type="button" aria-pressed="false">显示</button></div>
     <label><input type="checkbox" name="clear_psd2live_token">清除 MCP 令牌</label>
-    <button type="submit">保存会话设置</button>
+    <div class="row">
+      <button type="submit" class="grow">保存会话设置</button>
+      <button type="button" id="shutdown">停止后台服务</button>
+    </div>
   </form>
 </dialog>
 <dialog id="viewer" closedby="any" aria-labelledby="caption">

@@ -2,6 +2,12 @@
 
 ## 本地 Web 控制面板
 
+Windows 下可用项目虚拟环境的 `.venv\Scripts\pythonw.exe` 打开 `tools/launch_panel.pyw`。
+将两者的完整路径分别作为快捷方式的程序和参数（路径含空格时分别加双引号），双击即可无黑框启动。
+重复双击会在浏览器中打开已有面板。项目保存在 `work/panel_projects`，启动失败可查看 `work/panel_launcher.log`。
+关闭网页后服务仍在运行。要退出，请在「工作室设置」中点击「停止后台服务」并确认。
+若有任务正在运行，请等任务结束后再试。
+
 在已配置项目环境的终端中运行 `wt-live2d panel --open`，或执行
 `python -m wt_live2d.cli panel --host 127.0.0.1 --port 8780 --projects-dir work/panel_projects`，
 打开 http://127.0.0.1:8780/ 。服务没有登录验证，请保持本机监听。按 Ctrl+C 停止服务。

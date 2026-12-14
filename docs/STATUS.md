@@ -28,7 +28,7 @@
 | Phase 2：双拆件后端（NB3 59 层 + 九向参考 + See-through 适配器）+ 端到端串联 | 已验收 | 已提交 `429043c` |
 | Phase 3：PSD2Live Streamable HTTP MCP 建模桥 + 导出与损失报告 + 本地 HTTP Mock 回归 | 已验收 | 已提交 `2396277` |
 | Phase 4：多姿态自动视觉质检闭环 + Windows 临时目录锁重试加固 | 已验收 | 已提交 `bbd9318` 并同步 `origin/main` |
-| 本地 Web 控制面板（`wt-live2d panel`） | 已验收 | 已覆盖四阶段全功能与浏览器浅/深色/移动端视觉验收；待确认后推送远端 |
+| 本地 Web 控制面板（`wt-live2d panel` + 无窗口启动器与桌面快捷方式） | 已验收 | 已覆盖四阶段、无黑框双击启动、设置页停服与桌面快捷方式；待确认后推送远端 |
 
 ## 决策记录
 
@@ -42,3 +42,4 @@
 | D-006 | 2026-12-14 | Phase 3 经 1 轮协议对齐返工后独立验收通过（97/97 pytest 通过，新增 24 项基于真实本机 TCP ThreadingHTTPServer 的 MCP/编排回归测试，UTF-8 无 BOM / LF 全检通过）。净室自研 PSD2Live v3.13.2 Streamable HTTP `/mcp` 客户端（core/full 双路由、JSON/SSE 解码、Bearer/Mcp-Session-Id、后台 `job_wait` 终态校验、CAS `state`、预览试跑/原子提交/检查点回滚）及 `auto_rigger`、`rig` / `run --rig` CLI。返工对齐了 4 处官方文档线协议差异：`view_render_poses` 的 `viewport` + 扁平 `poses`、`workspace_preview_edits` 顶层与嵌套 `diagnostics` 合并、`workspace_inspect` 优先采集 `quality`、以及 core 模式直发 `wait_ms` 与 `workspace_get_operation` 的 `id` 字段。另记录复测中观察到的 Windows `staging_directory` 偶发 `WinError 32` 文件锁瞬态冲突，列入 Phase 4 顺手加固。 |
 | D-007 | 2026-12-14 | Phase 4 经 1 轮定向返工后独立验收通过（136/136 pytest 通过，含既有 97 项 + 新增 39 项，UTF-8 无 BOM / LF 全检通过，零新增依赖）。完成 Windows `staging_directory` 瞬态 `PermissionError` 指数退避重试加固、`GeminiClientProtocol.plan_json` 向后兼容多图输入、渲染帧硬指标检测（独立 PNG 与单张 3×3 拼图切片、前景占比、内部 Alpha 裂口空洞、排除底边的上左右裁切、纯不透明空白帧、白底中性姿态 RGB MAE、损坏 PNG 及导出错误/警告聚合）、多模态 Gemini 视觉审片、有界 2 轮检查点修复/退化自动回滚/接受后重存重导闭环、自包含 HTML 与带标签拼图质检报告，以及 `qa` / `rig --qa` / `run --rig --qa` 四阶段 CLI 串联。返工修复 4 项审计与边界缺陷：(1) 修复失败记录独立落账不覆写上一轮已接受记录，且异常清理回滚不遮蔽原错；(2) 修复后候选轮不沿用过期 Round 1 导出错误，改由最终重导实测判定；(3) 保留未命名首帧原文件名并安全跳过缺失的可选热力图；(4) CLI 三个入口统一透传 `GEMINI_PLANNER_MODEL` 至审片模型。 |
 | D-008 | 2026-12-14 | 本地 Web 控制面板（`wt-live2d panel`）经 1 轮浏览器实看截图与代码审查返工后独立验收通过（145/145 pytest 通过，新增 9 项本机 HTTP/SSE/全链路面板回归测试，`node --check` 与 10 文件 UTF-8 无 BOM / LF 全检通过，零新增依赖）。后端基于标准库 `ThreadingHTTPServer` 实现项目隔离、路径穿越与符号链接防护、CSRF 同源及自定义头拦截、纯内存脱敏凭据管理、全局串行任务互斥（409）、SSE 实时日志推送与 PSD2Live 连通探测；前端零 CDN/零内联 JS/零 `innerHTML`，支持浅/深色双主题、四区域 SVG 可拖动缩放裁切框、59 层勾选重绘、高清棋盘格灯箱、精修 5× 差异热力图、建模导出下载与质检回滚时间线。返工一并修复了 390×844 移动端顶栏折行、标签防压缩、侧栏去嵌套滚动裁切、灯箱右对齐、裁切值四位小数、高对比度标签下划线、SSE 日志数组保底与 Windows 空 MIME 拖拽上传，并在真实浏览器（1440×900 浅/深色与 390×844 移动端，0 控制台错误 / 0 失败请求）复拍验收通过。另记录外部便携版 `PSD2Live` v3.13.2 已校验 SHA-256 并解压至仓外 `C:\Tools\PSD2Live`。 |
+| D-009 | 2026-12-14 | 补齐 Windows 无黑框幂等启动器（`src/wt_live2d/panel/launcher.py` + `tools/launch_panel.pyw`）、六档多分辨率品牌图标（`tools/wt_live2d_studio.ico`）与设置页安全停服接口（`POST /api/shutdown`，任务运行中 409、空闲优雅关闭 SSE 与服务），并在 Windows 侧禁用 `allow_reuse_address` 防重复绑定。全量回归 150/150 pytest 通过，独立验证 `pythonw.exe` 无窗口启动/健康复用/停服，并在桌面创建 `wt-live2d Studio.lnk` 快捷方式。 |

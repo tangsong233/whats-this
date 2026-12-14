@@ -158,10 +158,26 @@ async function probe(manual = false) {
   } finally { probing = $('probe').disabled = false; }
 }
 $('probe').addEventListener('click', () => probe(true));
-setInterval(() => {
+const probeTimer = setInterval(() => {
   if (configured && !document.hidden && !active) probe();
 }, 30000);
 $('settings').addEventListener('click', () => $('preferences').showModal());
+let stream;
+$('shutdown').addEventListener('click', async () => {
+  if (!confirm('确定停止本地控制面板服务吗？正在运行的任务不会被强行中断。')) return;
+  $('shutdown').disabled = true;
+  try {
+    await api('/api/shutdown', 'POST');
+    clearInterval(probeTimer);
+    stream?.close();
+    signal('connection', '已停止', false);
+    $('preferences').close();
+    notice('后台服务已停止，可直接关闭此页面');
+  } catch (error) {
+    $('shutdown').disabled = false;
+    handle(error);
+  }
+});
 $('config').addEventListener('submit', e => {
   e.preventDefault();
   const data = Object.fromEntries(new FormData(e.target));
@@ -609,7 +625,7 @@ function record(job) {
 }
 
 function events() {
-  const stream = new EventSource('/api/events');
+  stream = new EventSource('/api/events');
   stream.addEventListener('snapshot', e => {
     signal('connection','实时连接',true);
     jobs.clear();

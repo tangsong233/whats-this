@@ -1,9 +1,12 @@
 import base64
 import os
 import time
+from collections.abc import Sequence
 from typing import Protocol
 
 from google import genai
+
+ImageInput = bytes | bytearray | Sequence[bytes]
 
 
 class GeminiGenerationError(RuntimeError):
@@ -11,7 +14,7 @@ class GeminiGenerationError(RuntimeError):
 
 
 class GeminiClientProtocol(Protocol):
-    def plan_json(self, model, prompt, image_png_bytes, schema_model): ...
+    def plan_json(self, model, prompt, image_png_bytes: ImageInput, schema_model): ...
 
     def generate_image(self, model, prompt, reference_images_png_bytes, *,
                        aspect_ratio="1:1", image_size="2K", transparent=True,
@@ -70,10 +73,14 @@ class GoogleGenAIAdapter:
                     ) from exc
                 time.sleep(self.backoff_seconds * 2**attempt)
 
-    def plan_json(self, model, prompt, image_png_bytes, schema_model):
+    def plan_json(self, model, prompt, image_png_bytes: ImageInput, schema_model):
+        images = [image_png_bytes] if isinstance(image_png_bytes, (bytes, bytearray)) else image_png_bytes
+        if not images:
+            raise ValueError("expected at least one image")
+        blocks = [_block(image) for image in images]
         return self._request(
             lambda result: schema_model.model_validate_json(result.output_text),
-            model=model, input=[_block(image_png_bytes), {"type": "text", "text": prompt}],
+            model=model, input=[*blocks, {"type": "text", "text": prompt}],
             response_format={"type": "text", "mime_type": "application/json",
                              "schema": schema_model.model_json_schema()},
         )

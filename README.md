@@ -111,3 +111,36 @@ $env:PSD2LIVE_MCP_ENDPOINT = "http://127.0.0.1:23871/mcp"
 输出目录中，`model.psd2live` 是工程，`renders/` 存放九姿态渲染返回的 PNG，`exports/<目标>/` 存放模型和对应的 `*.report.json`。检查 `rig_report.json` 中的质量信息、损失摘要和各目标的警告与错误。挂图、预设或编辑失败时会尝试切回 `pre-auto-rig` 检查点，查看 `rolled_back` 和 `rollback_reason` 确认结果。渲染和导出失败不会撤销已完成的编辑。
 
 离线测试使用本机随机端口上的 HTTP 模拟服务，覆盖 core/full 路由、后台任务和回滚。模拟导出文件只用于验证编排，模型兼容性需用外部 PSD2Live 实机验证。
+
+## Phase 4 多姿态质检
+
+已有渲染时可以完全离线复查。以下命令在仓库根目录执行。报告里的相对输入路径也以当前工作目录为准。
+
+```powershell
+$env:PYTHONPATH = "src"
+$env:PYTHONDONTWRITEBYTECODE = "1"
+
+# 从建模报告读取九张独立图或一张 3×3 拼图，并检查导出诊断
+& .\.venv\Scripts\python.exe -m wt_live2d.cli qa --rig-report outputs/full/rig_report.json --postprocess-report outputs/full/postprocess_report.json --reference portrait.png --out outputs/full
+
+# 独立 PNG 按输入顺序检查，第一张作为中性姿态
+& .\.venv\Scripts\python.exe -m wt_live2d.cli qa --renders neutral.png,blink.png --reference portrait.png --out outputs/check --max-hole-ratio 0.005 --max-border-clip 0.15 --max-neutral-mae 18
+
+# 四阶段离线回归，使用假 Gemini 客户端和本机 HTTP Mock，无需密钥
+& .\.venv\Scripts\python.exe -m pytest -v
+```
+
+透明图检查前景占比、内部空洞、上边及左右裁切，允许半身像贴底。不透明图检查空白帧。提供参考图时，另算白底中性姿态 RGB MAE。导出错误、空输入和损坏图片会使检查失败。加 `--fail-on-export-warnings` 可把导出警告也视为失败。命令 `qa` 输出 JSON，通过返回 0，失败返回 1。
+
+打开输出目录的 `qa_report.html` 查看每轮指标、视觉审片和回滚原因。请把同目录的 `qa_contact_sheet.png`、参考图和热图一起保留。绿框和红框分别表示单姿态硬指标通过和失败，总结论还考虑导出及视觉评分。`qa_report.json` 记录各轮原图路径和修复步骤，重渲染结果位于 `renders/qa_round_02/` 等目录。
+
+以下命令需要已配置的 PSD2Live 服务。第二条还会调用 Gemini 生成服务。
+
+```powershell
+& .\.venv\Scripts\python.exe -m wt_live2d.cli rig --psd outputs/demo/model.psd --out outputs/rig --qa
+& .\.venv\Scripts\python.exe -m wt_live2d.cli run --image portrait.png --out outputs/full --rig --qa
+```
+
+`--qa` 默认只做硬指标检查。建模时需保留姿态渲染。`rig` 或 `run --rig` 加 `--qa-visual-review` 会自动启用 QA，并向 Gemini 发送拼图、可用参考图和诊断。单独执行 `qa` 时用 `--visual-review` 开启审片，默认要求审片通过且分数至少 7.5。仅当需要在当前打开的工程上尝试修复时才给单独的 `qa` 指定 `--endpoint`，先确认服务中打开的工程与渲染匹配。
+
+修复需要 MCP 连接和审片建议，Python 调用也可传入 `repair_planner`。没有建议时直接结束。默认最多修复两次，共评估三轮。`qa --max-repair-rounds` 接受 0 到 5，设为 0 只评估。修复前建立检查点并预览，编辑失败或复查退化会尝试回滚并停止。串联建模时，保留的修复会按原配置重新保存工程和导出。独立 `qa` 命令不自动覆盖工程文件或导出物。

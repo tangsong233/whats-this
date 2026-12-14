@@ -108,12 +108,43 @@ def run_split_stage(client, image_path, plan, work_dir, *, backend="nb3", nine_v
     return report
 
 
-def run_rig_stage(psd_path, output_dir, *, config=None, client=None,
-                  nine_view_sheet_path=None, extra_edits=None):
-    from ..rigging.auto_rigger import run_auto_rig
+def run_qa_stage(out_dir, *, endpoint=None, **kwargs):
+    from ..qa.qa_loop import run_qa_loop
+    from ..rigging.psd2live_mcp import PSD2LiveMCPClient
 
-    return run_auto_rig(psd_path, output_dir, config=config, client=client,
-                        nine_view_sheet_path=nine_view_sheet_path, extra_edits=extra_edits)
+    if endpoint and kwargs.get("mcp_client") is None:
+        with PSD2LiveMCPClient(endpoint) as client:
+            return run_qa_loop(out_dir, mcp_client=client, **kwargs)
+    return run_qa_loop(out_dir, **kwargs)
+
+
+def run_rig_stage(psd_path, output_dir, *, config=None, client=None,
+                  nine_view_sheet_path=None, extra_edits=None, qa=False,
+                  qa_config=None, qa_client=None, reference_image_path=None,
+                  postprocess_report_path=None):
+    from ..rigging.auto_rigger import rig_connection, run_auto_rig
+    from ..rigging.psd2live_mcp import PSD2LiveRigError
+    from ..schema.rig import RigConfig
+
+    cfg = config or RigConfig()
+    options = dict(config=cfg, nine_view_sheet_path=nine_view_sheet_path, extra_edits=extra_edits)
+    if not qa:
+        return run_auto_rig(psd_path, output_dir, client=client, **options)
+    if not cfg.render_poses:
+        raise ValueError("--qa requires pose rendering, remove --no-render")
+    with rig_connection(cfg, client) as mcp:
+        rig = run_auto_rig(psd_path, output_dir, client=mcp, **options)
+        result = run_qa_stage(
+            output_dir, config=qa_config, mcp_client=mcp, gemini_client=qa_client,
+            rig_report=rig, reference_image_path=reference_image_path,
+            nine_view_sheet_path=nine_view_sheet_path, postprocess_report_path=postprocess_report_path,
+            save_project_path=rig.project_file_path, reexport_targets=cfg.export_targets)
+        rig.final_state = mcp.state
+        (Path(output_dir) / "rig_report.json").write_text(
+            rig.model_dump_json(indent=2) + "\n", encoding="utf-8", newline="\n")
+        if not result.passed:
+            raise PSD2LiveRigError(f"{result.summary}, see {result.html_report_path}", rig)
+        return rig
 
 
 def run_end_to_end_pipeline(image_path, output_dir, *, client=None, mode="preset", intent="",
@@ -121,10 +152,15 @@ def run_end_to_end_pipeline(image_path, output_dir, *, client=None, mode="preset
                             planner_model="gemini-4-neon", image_model="gemini-nano-banana-3",
                             enable_edge_refine=True, enable_face_clean=True,
                             build_psd=True, max_shift=None, rig=False,
-                            rig_config=None, rig_client=None) -> PostprocessReport:
+                            rig_config=None, rig_client=None, qa=False, qa_config=None,
+                            qa_client=None) -> PostprocessReport:
     from ..splitters.gemini_client import GoogleGenAIAdapter
     from ..splitters.nb3_splitter import convert_to_apose, plan_with_gemini
 
+    if qa and not rig:
+        raise ValueError("--qa requires --rig")
+    if qa and rig_config and not rig_config.render_poses:
+        raise ValueError("--qa requires pose rendering")
     if rig and not build_psd:
         raise ValueError("--rig requires PSD output, remove --no-psd")
     if max_shift is not None and max_shift < 0:
@@ -144,6 +180,8 @@ def run_end_to_end_pipeline(image_path, output_dir, *, client=None, mode="preset
         from ..rigging.psd2live_mcp import PSD2LiveRigError
 
         result = run_rig_stage(report.psd_path, root, config=rig_config, client=rig_client,
+                               qa=qa, qa_config=qa_config, qa_client=client if qa_client is None else qa_client,
+                               reference_image_path=image_path, postprocess_report_path=root / "postprocess_report.json",
                                nine_view_sheet_path=split.nine_view.sheet_path if split.nine_view else None)
         if any(export.errors for export in result.exports):
             raise PSD2LiveRigError(f"Export errors, see {root / 'rig_report.json'}", result)

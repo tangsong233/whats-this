@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import subprocess
+import time
 from contextlib import contextmanager
 from shutil import rmtree
 from uuid import uuid4
@@ -13,14 +14,25 @@ WRITER = Path(__file__).resolve().parents[3] / "tools/psd_writer/build_psd.mjs"
 
 
 @contextmanager
-def staging_directory(parent):
+def staging_directory(parent, *, retries=5, delay_seconds=0.05):
+    if retries < 0 or delay_seconds < 0:
+        raise ValueError("negative cleanup retry settings")
     # Inherit the workspace ACL on Windows, including sandbox access.
     root = parent / (".wt-" + uuid4().hex)
     root.mkdir()
     try:
         yield root
     finally:
-        rmtree(root)
+        for attempt in range(retries + 1):
+            try:
+                rmtree(root)
+                break
+            except FileNotFoundError:
+                break
+            except PermissionError:
+                if attempt == retries:
+                    raise
+                time.sleep(delay_seconds * 2**attempt)
 
 
 def build_layered_psd(layers, output, preview=None):

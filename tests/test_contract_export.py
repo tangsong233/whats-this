@@ -84,3 +84,36 @@ def test_writer_failure_cleanup(workspace, monkeypatch):
         psd_builder.build_layered_psd([layer], path)
     assert path.read_bytes() == b"prior output"
     assert list(workspace.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("locked", [0, 2, 3])
+def test_staging_lock_retry(workspace, monkeypatch, locked):
+    remove = psd_builder.rmtree
+    error = PermissionError("locked")
+    calls, sleeps = [], []
+
+    def cleanup(path):
+        calls.append(path)
+        if len(calls) <= locked:
+            raise error
+        remove(path)
+
+    monkeypatch.setattr(psd_builder, "rmtree", cleanup)
+    monkeypatch.setattr(psd_builder.time, "sleep", sleeps.append)
+    if locked == 3:
+        with pytest.raises(PermissionError) as caught:
+            with psd_builder.staging_directory(workspace, retries=2) as folder:
+                assert folder.is_dir()
+        assert caught.value is error
+        remove(folder)
+    else:
+        with psd_builder.staging_directory(workspace, retries=2) as folder:
+            assert folder.is_dir()
+    assert not folder.exists()
+    assert calls == [folder] * min(locked + 1, 3)
+    assert sleeps == [0.05, 0.1][:locked]
+
+
+def test_staging_already_removed(workspace):
+    with psd_builder.staging_directory(workspace) as folder:
+        folder.rmdir()

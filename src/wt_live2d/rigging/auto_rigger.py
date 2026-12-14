@@ -64,7 +64,25 @@ def _author(client, config, report, sheet, edits):
         client.apply_edits(edits, summary="wt-live2d auto-rig edits", preview_first=True)
 
 
-def _render(client, config, report, root, project):
+def rig_connection(cfg, client=None):
+    return nullcontext(client) if client is not None else PSD2LiveMCPClient(
+        cfg.endpoint, cfg.token, timeout_seconds=cfg.timeout_seconds,
+        job_poll_timeout_ms=cfg.job_poll_timeout_ms, max_job_wait_seconds=cfg.max_job_wait_seconds,
+    )
+
+
+def save_project(client, path):
+    path = Path(path).resolve()
+    _write(client, "project_save_as", path=str(path))
+    if not path.is_file():
+        raise PSD2LiveError(f"Missing saved project: {path}")
+    return path
+
+
+def render_qa_poses(client, config, folder, project=None):
+    if project is None:
+        inspected = client.inspect().data
+        project = {**client.overview().data, **inspected, **inspected.get("project", {})}
     canvas = project.get("canvas") or project
     width = canvas.get("width", project.get("canvas_width"))
     height = canvas.get("height", project.get("canvas_height"))
@@ -77,17 +95,18 @@ def _render(client, config, report, root, project):
     }, include_context=True)
     if not result.images:
         raise PSD2LiveError("view_render_poses: missing PNG content")
-    folder = root / "renders"
-    folder.mkdir(exist_ok=True)
+    paths = []
+    folder.mkdir(parents=True, exist_ok=True)
     for index, image in enumerate(result.images):
         if not image.startswith(b"\x89PNG\r\n\x1a\n"):
             raise PSD2LiveError("view_render_poses: expected PNG")
         path = folder / f"poses_{index + 1:02}.png"
         path.write_bytes(image)
-        report.render_paths.append(str(path))
+        paths.append(str(path))
+    return paths
 
 
-def _export(client, root, target):
+def export_target_artifact(client, root, target):
     folder = root / "exports" / target
     folder.mkdir(parents=True, exist_ok=True)
     requested = folder / f"model.{target}"
@@ -129,10 +148,7 @@ def run_auto_rig(psd_path, out_dir, *, config: RigConfig | None = None,
         raise ValueError(f"Expected an existing .psd file: {psd}")
     cfg = config or RigConfig()
     root = Path(out_dir).resolve()
-    connection = nullcontext(client) if client is not None else PSD2LiveMCPClient(
-        cfg.endpoint, cfg.token, timeout_seconds=cfg.timeout_seconds,
-        job_poll_timeout_ms=cfg.job_poll_timeout_ms, max_job_wait_seconds=cfg.max_job_wait_seconds,
-    )
+    connection = rig_connection(cfg, client)
     with connection as mcp:
         root.mkdir(parents=True, exist_ok=True)
         mcp.call("project_import_psd", {
@@ -163,15 +179,11 @@ def run_auto_rig(psd_path, out_dir, *, config: RigConfig | None = None,
                 raise PSD2LiveRigError(report.rollback_reason, report) from exc
 
             if cfg.render_poses:
-                _render(mcp, cfg, report, root, project)
+                report.render_paths = render_qa_poses(mcp, cfg, root / "renders", project)
             if cfg.save_project:
-                path = root / "model.psd2live"
-                _write(mcp, "project_save_as", path=str(path))
-                if not path.is_file():
-                    raise PSD2LiveError(f"Missing saved project: {path}")
-                report.project_file_path = str(path)
+                report.project_file_path = str(save_project(mcp, root / "model.psd2live"))
             for target in cfg.export_targets:
-                report.exports.append(_export(mcp, root, target))
+                report.exports.append(export_target_artifact(mcp, root, target))
         finally:
             report.final_state = mcp.state
             (root / "rig_report.json").write_text(

@@ -7,13 +7,20 @@ import cv2
 from pydantic import ValidationError
 
 from .orchestrator.pipeline import (
-    read_manifest, run_end_to_end_pipeline, run_refine_pipeline, run_rig_stage, run_split_stage,
+    read_manifest, run_end_to_end_pipeline, run_refine_pipeline, run_qa_stage, run_rig_stage, run_split_stage,
 )
 from .schema.rig import RigConfig
+from .schema.qa import QAConfig
 
 
 def _csv(value):
     return [item.strip() for item in value.split(",")]
+
+
+def _qa_config(visual_review, **options):
+    return QAConfig(use_visual_review=visual_review,
+                    reviewer_model=os.getenv("GEMINI_PLANNER_MODEL") or QAConfig().reviewer_model,
+                    **options)
 
 
 def _generation(args):
@@ -42,6 +49,8 @@ def _generation(args):
         print(report.model_dump_json(indent=2))
         return int(bool(report.failed_layers))
     else:
+        if args.qa and not args.rig:
+            raise ValueError("--qa requires --rig")
         if args.rig and not args.no_psd and not os.getenv("PSD2LIVE_MCP_TOKEN", "").strip():
             raise ValueError("PSD2LIVE_MCP_TOKEN is required")
         report = run_end_to_end_pipeline(
@@ -49,7 +58,8 @@ def _generation(args):
             nine_view=args.nine_view, native_alpha=not args.chroma_fallback,
             planner_model=planner, image_model=model, build_psd=not args.no_psd,
             enable_edge_refine=not args.no_edge_refine, enable_face_clean=not args.no_face_clean,
-            max_shift=args.max_shift, rig=args.rig,
+            max_shift=args.max_shift, rig=args.rig, qa=args.qa,
+            qa_config=_qa_config(args.qa_visual_review),
             rig_config=RigConfig(export_targets=_csv(args.rig_targets)) if args.rig else None)
         print(f"MAE {report.mae_before:.4f} -> {report.mae_after:.4f}")
     return 0
@@ -98,8 +108,42 @@ def main(argv=None):
     rig.add_argument("--targets", default="cmo3,moc3")
     rig.add_argument("--no-render", action="store_true")
     rig.add_argument("--no-save-project", action="store_true")
+    for command in (rig, run):
+        command.add_argument("--qa", action="store_true", help="check pose quality after rigging")
+        command.add_argument("--qa-visual-review", action="store_true", help="enable QA with Gemini")
+    qa = commands.add_parser("qa", help="check rendered poses and export diagnostics")
+    qa.add_argument("--out", required=True)
+    qa.add_argument("--renders", help="comma-separated PNG paths")
+    qa.add_argument("--rig-report")
+    qa.add_argument("--postprocess-report")
+    qa.add_argument("--reference")
+    qa.add_argument("--nine-view-sheet")
+    qa.add_argument("--visual-review", action="store_true")
+    qa.add_argument("--endpoint", help="active PSD2Live MCP endpoint for repairs")
+    defaults = QAConfig()
+    qa.add_argument("--max-repair-rounds", type=int, default=defaults.max_repair_rounds)
+    qa.add_argument("--max-neutral-mae", type=float, default=defaults.max_neutral_mae)
+    qa.add_argument("--max-hole-ratio", type=float, default=defaults.max_interior_hole_ratio)
+    qa.add_argument("--max-border-clip", type=float, default=defaults.max_border_clip_ratio)
+    qa.add_argument("--min-visual-score", type=float, default=defaults.min_visual_score)
+    qa.add_argument("--fail-on-export-warnings", action="store_true")
     args = parser.parse_args(argv)
+    if args.command in ("run", "rig"):
+        args.qa = args.qa or args.qa_visual_review
     try:
+        if args.command == "qa":
+            config = _qa_config(
+                args.visual_review, max_repair_rounds=args.max_repair_rounds,
+                max_neutral_mae=args.max_neutral_mae, max_interior_hole_ratio=args.max_hole_ratio,
+                max_border_clip_ratio=args.max_border_clip, min_visual_score=args.min_visual_score,
+                allow_export_warnings=not args.fail_on_export_warnings)
+            report = run_qa_stage(
+                args.out, config=config, endpoint=args.endpoint,
+                render_paths=_csv(args.renders) if args.renders else None,
+                rig_report_path=args.rig_report, postprocess_report_path=args.postprocess_report,
+                reference_image_path=args.reference, nine_view_sheet_path=args.nine_view_sheet)
+            print(report.model_dump_json(indent=2))
+            return int(not report.passed)
         if args.command == "rig":
             config = RigConfig(
                 endpoint=args.endpoint, modifiers=args.modifiers,
@@ -108,6 +152,7 @@ def main(argv=None):
                 save_project=not args.no_save_project,
             )
             report = run_rig_stage(args.psd, args.out, config=config,
+                                   qa=args.qa, qa_config=_qa_config(args.qa_visual_review),
                                    nine_view_sheet_path=args.nine_view_sheet)
             print(report.model_dump_json(indent=2))
             return int(any(export.errors for export in report.exports))
@@ -128,6 +173,8 @@ def main(argv=None):
         label = "manifest" if args.command in ("refine", "validate-manifest") else "plan"
         if args.command == "rig" or (args.command == "run" and args.rig and exc.title == "RigConfig"):
             label = "rig"
+        if args.command == "qa" or exc.title == "QAConfig":
+            label = "qa"
         print(f"invalid {label}:", exc, file=sys.stderr)
     except (ValueError, RuntimeError, OSError, cv2.error) as exc:
         label = "refine" if args.command == "validate-manifest" else args.command

@@ -1,0 +1,11 @@
+{
+  "name": "wt-live2d-psd-writer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Cubism-compatible multi-layer PSD writer powered by ag-psd and pngjs",
+  "dependencies": {
+    "ag-psd": "^28.0.0",
+    "pngjs": "^7.0.0"
+  }
+}

@@ -29,3 +29,8 @@ __pycache__/
 venv/
 dist/
 build/
+.pytest_cache/
+*.egg-info/
+.ruff_cache/
+work/
+outputs/

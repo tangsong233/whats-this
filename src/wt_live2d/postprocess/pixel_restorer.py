@@ -1,0 +1,133 @@
+"""Canvas-sized straight RGBA arrays. Input order breaks z-index ties."""
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+from ..schema.project import LayerRestoreReport, LayerSpec
+
+
+@dataclass
+class Layer:
+    spec: LayerSpec
+    rgba: np.ndarray
+
+
+def composite(layers, reference):
+    # Premultiplied source-over with a separable blend on the overlap.
+    rgb = np.zeros(reference.shape[:2] + (3,), np.float32)
+    alpha = np.zeros_like(rgb[..., :1])
+    for layer in sorted(layers, key=lambda l: l.spec.z_index):
+        s = layer.spec
+        if not s.visible or s.alternative:
+            continue
+        src = layer.rgba[..., :3].astype(np.float32) / 255
+        a = layer.rgba[..., 3:] * np.float32(s.opacity / 255)
+        if s.blend_mode != "normal":
+            dst = np.divide(rgb, alpha, out=np.zeros_like(rgb), where=alpha > 0)
+            match s.blend_mode:
+                case "multiply":
+                    blend = src * dst
+                case "screen":
+                    blend = src + dst - src * dst
+                case "linear_dodge":
+                    blend = np.minimum(1, src + dst)
+                case "overlay":
+                    blend = np.where(dst <= .5, 2 * src * dst, 1 - 2 * (1-src) * (1-dst))
+            src = (1-alpha) * src + alpha * blend
+        rgb = src * a + rgb * (1-a)
+        alpha = a + alpha * (1-a)
+    np.divide(rgb, alpha, out=rgb, where=alpha > 0)
+    return np.rint(np.dstack((rgb, alpha)) * 255).clip(0, 255).astype(np.uint8)
+
+
+def quality(image, reference):
+    diff = cv2.absdiff(image[..., :3], reference[..., :3])
+    foreground = reference[..., 3] > 0
+    mae = float(diff[foreground].mean()) if foreground.any() else 0.0
+    return mae, cv2.convertScaleAbs(diff, alpha=5)
+
+
+def find_shift(image, reference, blocked, limit):
+    h, w = blocked.shape
+    target = (reference[..., 3] >= 220) & ~blocked
+    opaque = image[..., 3] >= 220
+    x, y, bw, bh = cv2.boundingRect(opaque.astype(np.uint8))
+    src = np.ascontiguousarray(image[..., :3])
+    ref = np.ascontiguousarray(reference[..., :3])
+
+    def score(dx, dy):
+        left, right = max(x, -dx), min(x+bw, w-dx)
+        top, bottom = max(y, -dy), min(y+bh, h-dy)
+        if right <= left or bottom <= top:
+            return np.inf
+        a = np.s_[top:bottom, left:right]
+        b = np.s_[top+dy:bottom+dy, left+dx:right+dx]
+        mask = (opaque[a] & target[b]).astype(np.uint8)
+        if cv2.countNonZero(mask) < 64:
+            return np.inf
+        return sum(cv2.mean(cv2.absdiff(src[a], ref[b]), mask)[:3]) / 3
+
+    baseline = score(0, 0)
+    if not np.isfinite(baseline) or baseline < .5:
+        return 0, 0
+    best = (baseline, 0, 0, 0)
+    for dy in range(-min(limit, h-1), min(limit, h-1)+1):
+        for dx in range(-min(limit, w-1), min(limit, w-1)+1):
+            if dx or dy:
+                best = min(best, (score(dx, dy), dx*dx + dy*dy, dx, dy))
+    return best[2:] if baseline - best[0] >= .5 else (0, 0)
+
+
+def skip_reason(s):
+    if s.alternative:
+        return "expression_alt"
+    if not s.visible:
+        return "hidden"
+    if s.blend_mode != "normal":
+        return s.blend_mode
+    if s.restore_policy == "keep":
+        return "keep"
+
+
+def protected(mask):
+    return cv2.dilate(mask.astype(np.uint8), None).astype(bool)
+
+
+def restore_layers(layers, reference, *, max_shift=None, color_tolerance=45.0):
+    h, w = reference.shape[:2]
+    if max_shift is None:
+        max_shift = max(2, min(8, round(max(w, h) / 512)))
+    if max_shift < 0 or not 0 <= color_tolerance < np.inf:
+        raise ValueError("invalid max_shift or color_tolerance")
+    blocked = np.zeros((h, w), bool)
+    reports = []
+    for layer in reversed(sorted(layers, key=lambda l: l.spec.z_index)):
+        s = layer.spec
+        report = LayerRestoreReport(id=s.id, skipped_reason=skip_reason(s))
+        reports.append(report)
+        if not s.visible or s.alternative:
+            continue
+        if not report.skipped_reason and s.restore_policy in ("align", "align_restore") and max_shift:
+            dx, dy = find_shift(layer.rgba, reference, blocked, max_shift)
+            if dx or dy:
+                layer.rgba = cv2.warpAffine(
+                    layer.rgba, np.float32([[1, 0, dx], [0, 1, dy]]),
+                    (w, h), flags=cv2.INTER_NEAREST, borderValue=0,
+                )
+                report.dx, report.dy, report.aligned = dx, dy, True
+        image = layer.rgba
+        alpha = image[..., 3]
+        if not report.skipped_reason and s.restore_policy in ("restore", "align_restore"):
+            core = cv2.erode((alpha >= 245).astype(np.uint8), None,
+                             borderType=cv2.BORDER_CONSTANT, borderValue=0).astype(bool)
+            guard = protected(blocked)
+            report.occluded_protected_pixels = int(np.count_nonzero(guard & core))
+            diff = cv2.absdiff(image[..., :3], reference[..., :3])
+            restore = core & ~guard & (reference[..., 3] >= 245)
+            restore &= diff.max(axis=2) <= color_tolerance
+            image[restore, :3] = reference[restore, :3]
+            report.restored_pixels = int(restore.sum())
+        if s.opacity > 0:
+            blocked |= alpha > 0
+    return reports

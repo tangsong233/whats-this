@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wt-live2d"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["pillow", "numpy", "opencv-python", "pydantic>=2,<3"]
+
+[project.optional-dependencies]
+test = ["pytest", "psd-tools"]
+
+[project.scripts]
+wt-live2d = "wt_live2d.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider"

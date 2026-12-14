@@ -37,3 +37,53 @@ $env:PYTHONDONTWRITEBYTECODE = "1"
 - z_index 从小到大排列，同值按清单顺序。要保持单一组，请连续排列同组图层。交错时写入器会重开同名组以保留层序。
 
 边缘清理与 Node 写入器按 Kota-Ohno/seethrough-live2d-pipeline 的算法说明改编，见 [MIT 许可](third_party_licenses/seethrough-live2d-pipeline-MIT.txt)。
+
+
+## Phase 2 拆件与九向头部参考
+
+59 层预设和提示词来自 [sayaka-aiart/Live2D-Parts-Splitter 的 MIT 授权材料](third_party_licenses/Live2D-Parts-Splitter-MIT.txt)。以下命令使用已安装的 `wt-live2d` 入口，也可像上文一样替换为 `& .\.venv\Scripts\python.exe -m wt_live2d.cli`。
+
+### 离线规划
+
+```powershell
+wt-live2d plan --image work/character.png --out work/demo --mode preset
+```
+
+此命令不需要密钥，生成 `plan.json`，不调用模型。计划按从前到后排列，导出清单按从底到顶编号。裁切框中心 x、y 分别除以画布宽、高，正方形边长除以画布长边。自动框根据透明区域或白底前景估算，半身像和特殊构图建议先检查四个框。
+
+### Gemini 生成
+
+在进程环境里设置 `GEMINI_API_KEY`。`.env.example` 仅列出变量，不会自动加载。规划模型 `GEMINI_PLANNER_MODEL` 默认 `gemini-4-neon`，出图模型 `GEMINI_IMAGE_MODEL` 默认 `gemini-nano-banana-3`。使用 google-genai >=3.8.0 的 v1beta Interactions。以下命令会将参考图和提示词发给 Gemini，可能产生费用。完整预设首次拆件请求 59 次出图，九向另需 8 次，失败重试会增加请求次数。
+
+```powershell
+wt-live2d split --image work/character.png --plan work/demo/plan.json --out work/demo --nine-view
+wt-live2d split --image work/character.png --plan work/demo/plan.json --out work/demo --layers 009_brow_l,010_brow_r
+wt-live2d refine --manifest work/demo/manifest.json --out outputs/demo
+
+wt-live2d plan --image work/character.png --out work/custom --mode dynamic --intent "细分眼睑和发丝"
+wt-live2d run --image work/character.png --out outputs/full --mode preset --apose --nine-view
+```
+
+- `split` 输出 `layers/*.png`、`manifest.json`、`split_report.json` 和 `split_cache.json`。相同目录可续跑。`--layers` 强制重画所列层。计划中未选中的层只要 PNG 仍在磁盘上，清单就会保留，即使缓存已失效。`--force` 在未选层时重画全部。前发变化可能使后发缓存失效，需再执行一次不带选层参数的拆件。单层失败会保留成功层，CLI 返回 1。零成功时以错误和本次报告为准，目录里可能留有上次清单。
+- `run` 串联规划、NB3 拆件、可选九向和 Phase 1。任一拆件失败即停止，避免导出不完整 PSD。支持 `--mode dynamic --intent "..."`、`--no-psd`、`--no-edge-refine`、`--no-face-clean` 和 `--max-shift N`。`--apose` 每次先请求一次 A 姿势转换。
+- `split`、`run` 默认使用透明背景，可加 `--chroma-fallback` 切换绿幕或品红幕。乘算影和加亮层分别使用白底和黑底。`--nine-view` 从中心头部裁切图生成左右上下，再用中心、水平父图、垂直父图生成斜角，按方向缓存到 `nine_view/`，合成 `nine_view_sheet.png`。
+
+### 本地 See-through 与混合清单
+
+当前环境需有 psd-tools。设置 `SEETHROUGH_PYTHON` 为外部解释器路径，`SEETHROUGH_REPO` 为包含 `inference/scripts/inference_psd.py` 的仓库根目录。脚本工作目录为该仓库，默认参数为 `--input {input} --output {output}`。若外部版本参数不同，设置 `SEETHROUGH_ARGS` 为 JSON 字符串数组，例如 `["--image","{input}","--output_dir","{out_dir}"]`。脚本需在临时输出目录生成一个与原图同尺寸的 PSD。未启用九向时该后端无需 Gemini 密钥。
+
+```powershell
+wt-live2d split --backend seethrough --image work/character.png --plan work/demo/plan.json --out work/coarse
+```
+
+```python
+from wt_live2d.splitters.seethrough_adapter import merge_hybrid_layers
+from wt_live2d.orchestrator.pipeline import run_refine_pipeline
+
+merged = merge_hybrid_layers("work/coarse/manifest.json", "work/demo/manifest.json", "work/merged")
+run_refine_pipeline(merged, "outputs/merged")
+```
+
+混合时建议在独立目录准备只含精拆层的覆盖清单。先匹配相同 ID，再按非 `other` 角色成组替换，未匹配的新层追加到顶部。粗拆角色按图层名推断，请检查命名和层序。混合清单引用原有文件，需保留两个来源目录。外部适配器面向普通像素层，复杂组混合、蒙版和特效不保证还原。
+
+离线回归使用上文的 pytest 命令。测试注入假 Gemini 客户端，用本地替身脚本验证子进程，并用真实 ag-psd 写出 PSD 后通过 psd-tools 回读。

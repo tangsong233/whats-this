@@ -1,0 +1,353 @@
+from io import BytesIO
+from pathlib import Path
+import sys
+
+import numpy as np
+from PIL import Image
+from psd_tools import PSDImage
+import pytest
+from pydantic import ValidationError
+
+from wt_live2d.cli import main
+from wt_live2d.orchestrator.pipeline import (
+    load_images, read_manifest, run_end_to_end_pipeline, run_refine_pipeline,
+)
+from wt_live2d.schema.split import SplitPlan
+from wt_live2d.splitters import nb3_splitter as nb
+from wt_live2d.splitters.seethrough_adapter import _role, merge_hybrid_layers, run_seethrough_split
+
+
+@pytest.fixture
+def portrait(workspace):
+    path = workspace / "source.png"
+    Image.new("RGBA", (64, 96), (88, 54, 35, 255)).save(path)
+    return path
+
+
+class OfflineClient:
+    def __init__(self, fail=()):
+        self.calls = []
+        self.fail = fail
+
+    def generate_image(self, model, prompt, reference_images_png_bytes, **kwargs):
+        refs = reference_images_png_bytes
+        self.calls.append((model, prompt, refs, kwargs))
+        if len(self.calls) in self.fail:
+            raise RuntimeError("test failure")
+        image = Image.open(BytesIO(refs[0])).convert("RGBA")
+        image.putpixel((image.width // 2, image.height // 2), (len(self.calls), 44, 88, 255))
+        buf = BytesIO()
+        image.save(buf, format="PNG")
+        return buf.getvalue()
+
+
+def subset(image, *keys):
+    plan = nb.build_preset_plan(image)
+    plan.layers_front_to_back = [p for p in plan.layers_front_to_back if p.id in keys]
+    assert len(plan.layers_front_to_back) == len(keys)
+    return plan
+
+
+def test_preset_and_contract(portrait):
+    plan = nb.plan_with_gemini(None, portrait)
+    parts = plan.layers_front_to_back
+    assert len(parts) == 59
+    manifest = plan.to_layer_manifest(64, 96, portrait, {p.id: p.id + ".png" for p in parts})
+    assert [s.id for s in manifest.layers] == [p.id for p in reversed(parts)]
+    assert [s.z_index for s in manifest.layers] == list(range(59))
+    roles = {p.id: (p.group, p.role) for p in parts}
+    assert roles["007b_hair_crown"] == ("Head/Hair", "hair_front")
+    assert roles["009_brow_l"] == ("Head/Eyes", "eye")
+    assert roles["017_eye_hl_l"] == ("Head/Eyes", "highlight")
+    assert roles["026_mouth_upper_lip"] == ("Head/Mouth", "mouth")
+    assert roles["033_face_base"] == ("Head/Face", "face")
+    assert roles["057_hair_back"] == ("Back", "hair_back")
+    assert roles["008_shadow_bangs"][1] == "shadow"
+    row = parts[0].model_dump()
+    for invalid in [[], [row, row], [dict(row, id="../file")], [dict(row, group="a//b")]]:
+        with pytest.raises(ValidationError):
+            SplitPlan.model_validate(dict(plan.model_dump(), layers_front_to_back=invalid))
+
+
+def test_dynamic_and_apose(portrait, workspace):
+    class Dynamic(OfflineClient):
+        def plan_json(self, model, prompt, image_png_bytes, schema_model):
+            assert schema_model is SplitPlan and model == "gemini-4-neon"
+            assert "focus eyes" in prompt
+            assert Image.open(BytesIO(image_png_bytes)).size == (64, 96)
+            data = subset(portrait, "017_eye_hl_l").model_dump()
+            data["layers_front_to_back"][0]["blend_mode"] = "add"
+            return data
+
+    client = Dynamic()
+    plan = nb.plan_with_gemini(client, portrait, mode="dynamic", intent="focus eyes")
+    assert plan.layers_front_to_back[0].blend_mode == "linear_dodge"
+    out = nb.convert_to_apose(client, portrait, workspace / "a.png")
+    with Image.open(out) as image:
+        assert image.size == (64, 96) and image.mode == "RGBA"
+    assert not client.calls[0][3]["transparent"]
+
+
+@pytest.mark.parametrize("name,role", [
+    ("後ろ髪", "hair_back"), ("刘海", "hair_front"), ("前发", "hair_front"), ("后发", "hair_back"),
+])
+def test_hair_names(name, role):
+    assert _role(name) == role
+
+
+@pytest.fixture
+def transparent_plan(portrait):
+    plan = subset(portrait, "005_bangs_center")
+    plan.layers_front_to_back[0].crop_source = "head_crop"
+    crop = plan.recommended_crops.head_crop
+    crop.x_norm, crop.y_norm, crop.size_norm = .5, .5, 1.
+    image = Image.new("RGBA", (64, 96))
+    image.putpixel((33, 48), (255, 0, 0, 128))
+    image.save(portrait)
+    return plan
+
+
+@pytest.mark.parametrize("native,blend,transparent", [
+    (False, "normal", False), (True, "normal", True), (True, "multiply", False),
+    (True, "linear_dodge", False), (True, "screen", False),
+])
+def test_reference_background(portrait, workspace, transparent_plan, native, blend, transparent):
+    transparent_plan.layers_front_to_back[0].blend_mode = blend
+    client = OfflineClient()
+    nb.run_nb3_split(client, portrait, transparent_plan, workspace, native_alpha=native)
+    _, _, refs, options = client.calls[0]
+    assert options["transparent"] is transparent
+    with Image.open(BytesIO(refs[0])) as ref:
+        bg = (0, 0, 0, 0) if transparent else (0, 255, 0, 255)
+        assert ref.getpixel((48, 48)) == ref.getpixel((0, 48)) == bg
+        assert ref.getpixel((49, 48)) == ((255, 0, 0, 128) if transparent else (128, 127, 0, 255))
+
+
+def test_pose_and_views_background(portrait, workspace, transparent_plan):
+    client = OfflineClient()
+    nb.convert_to_apose(client, portrait, workspace / "pose.png", chroma_key_hex="#FF00FF")
+    nb.generate_nine_view_sheet(client, portrait, transparent_plan.recommended_crops,
+                                workspace, cell_size=32, chroma_key_hex="#FF00FF")
+    assert len(client.calls) == 9
+    for _, _, refs, options in client.calls:
+        assert not options["transparent"]
+        with Image.open(BytesIO(refs[0])) as ref:
+            assert ref.getpixel((ref.width // 2, 48)) == (255, 0, 255, 255)
+
+
+def test_partial_redraw_keeps_stale_rear(portrait, workspace):
+    front, face, rear = "005_bangs_center", "033_face_base", "057_hair_back"
+    plan = subset(portrait, front, face, rear)
+    client = OfflineClient()
+    assert nb.run_nb3_split(client, portrait, plan, workspace).generated_layers == [front, face, rear]
+    old_ref = client.calls[-1][2][0]
+    # Remove the previous occlusion so the rear reference hash changes.
+    class ClearFront(OfflineClient):
+        def generate_image(self, *args, **kwargs):
+            data = super().generate_image(*args, **kwargs)
+            with Image.open(BytesIO(data)) as image:
+                buf = BytesIO()
+                Image.new("RGBA", image.size).save(buf, format="PNG")
+                return buf.getvalue()
+
+    redraw = ClearFront()
+    report = nb.run_nb3_split(redraw, portrait, plan, workspace, layer_ids=[front])
+    assert len(redraw.calls) == 1 and report.generated_layers == [front]
+    assert [s.id for s in read_manifest(report.manifest_path).layers] == [rear, face, front]
+    assert nb.run_nb3_split(client, portrait, plan, workspace).generated_layers == [rear]
+    assert client.calls[-1][2][0] != old_ref
+
+
+def test_partial_first_run(portrait, workspace):
+    plan = subset(portrait, "009_brow_l", "033_face_base")
+    report = nb.run_nb3_split(OfflineClient(), portrait, plan, workspace, layer_ids=["009_brow_l"])
+    assert [s.id for s in read_manifest(report.manifest_path).layers] == ["009_brow_l"]
+
+
+def test_cache_and_rear(portrait, workspace):
+    plan = subset(portrait, "005_bangs_center", "057_hair_back", "033_face_base")
+    client = OfflineClient()
+    report = nb.run_nb3_split(client, portrait, plan, workspace)
+    assert report.generated_layers == ["005_bangs_center", "033_face_base", "057_hair_back"]
+    assert len(client.calls) == 3
+    ref = Image.open(BytesIO(client.calls[-1][2][0]))
+    assert ref.getpixel((ref.width // 2, ref.height // 2)) == (0, 0, 0, 0)
+    second = nb.run_nb3_split(client, portrait, plan, workspace)
+    assert second.skipped_cached_layers == report.generated_layers and len(client.calls) == 3
+    (workspace / "layers/033_face_base.png").write_bytes(b"damaged")
+    repaired = nb.run_nb3_split(client, portrait, plan, workspace)
+    assert repaired.generated_layers == ["033_face_base"]
+    plan.layers_front_to_back[1].part_task += " no eyes"
+    assert nb.run_nb3_split(client, portrait, plan, workspace).generated_layers == ["033_face_base"]
+    assert len(client.calls) == 5
+    nb.run_nb3_split(client, portrait, plan, workspace, remove_front_hair_for_back=False)
+    assert len(client.calls) == 6
+    ref = Image.open(BytesIO(client.calls[-1][2][0]))
+    assert ref.getpixel((ref.width // 2, ref.height // 2)) == (88, 54, 35, 255)
+    nb.run_nb3_split(client, portrait, plan, workspace, force=True, layer_ids=["033_face_base"])
+    assert len(client.calls) == 7
+
+
+def test_partial_failure_and_resume(portrait, workspace):
+    plan = subset(portrait, "001_hat", "008_shadow_bangs", "017_eye_hl_l")
+    client = OfflineClient([2])
+    report = nb.run_nb3_split(client, portrait, plan, workspace, native_alpha=False)
+    assert report.failed_layers == {"008_shadow_bangs": "test failure"}
+    assert all(not opts["transparent"] for *_, opts in client.calls)
+    assert len(read_manifest(report.manifest_path).layers) == 2
+    assert nb.run_nb3_split(client, portrait, plan, workspace, native_alpha=False).generated_layers == [
+        "008_shadow_bangs"]
+    with pytest.raises(RuntimeError, match="test failure"):
+        nb.run_nb3_split(OfflineClient([2]), portrait, plan, workspace, force=True, strict_fail=True)
+    assert len(read_manifest(report.manifest_path).layers) == 1
+    with pytest.raises(RuntimeError, match="test failure"):
+        nb.run_nb3_split(OfflineClient([1, 2, 3]), portrait, plan, workspace, force=True)
+    with pytest.raises(ValueError, match="unknown"):
+        nb.run_nb3_split(client, portrait, plan, workspace, layer_ids=["unknown"])
+
+
+def test_nine_views(portrait, workspace):
+    crops = nb.build_preset_plan(portrait).recommended_crops
+    client = OfflineClient()
+    report = nb.generate_nine_view_sheet(client, portrait, crops, workspace, cell_size=32)
+    assert [len(c[2]) for c in client.calls] == [1]*4 + [3]*4
+    images = {k: Path(path).read_bytes() for k, path in report.views.items()}
+    for i, key in enumerate("lrud"):
+        assert client.calls[i][2] == [images["c"]]
+        assert ("-30", "+30", "+20", "-20")[i] in client.calls[i][1]
+    for i, (h, v) in enumerate(["lu", "ru", "ld", "rd"], start=4):
+        assert client.calls[i][2] == [images["c"], images[h], images[v]]
+    with Image.open(report.sheet_path) as image:
+        assert image.size == (96, 96)
+    nb.generate_nine_view_sheet(client, portrait, crops, workspace, cell_size=16)
+    assert len(client.calls) == 8
+    Path(report.views["ul"]).unlink()
+    nb.generate_nine_view_sheet(client, portrait, crops, workspace)
+    assert len(client.calls) == 9
+
+
+def test_cli(portrait, workspace, monkeypatch, capsys):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    common = ["--image", str(portrait), "--out", str(workspace)]
+    assert main(["plan", *common, "--mode", "preset"]) == 0
+    path = workspace / "plan.json"
+    assert len(SplitPlan.model_validate_json(path.read_bytes()).layers_front_to_back) == 59
+    assert main(["plan", *common, "--mode", "dynamic"]) == 1
+    assert "GEMINI_API_KEY" in capsys.readouterr().err
+    assert main(["run", *common]) == 1
+    assert "GEMINI_API_KEY" in capsys.readouterr().err
+    client = OfflineClient()
+    monkeypatch.setattr("wt_live2d.splitters.gemini_client.GoogleGenAIAdapter", lambda: client)
+    args = ["split", *common, "--plan", str(path), "--layers", "009_brow_l"]
+    assert main(args) == main(args) == 0
+    assert len(client.calls) == 2
+    assert [l.id for l in read_manifest(workspace / "manifest.json").layers] == ["009_brow_l"]
+    assert main(["run", *common, "--apose", "--no-psd", "--no-face-clean",
+                 "--no-edge-refine", "--max-shift", "0", "--nine-view", "--chroma-fallback"]) == 0
+    assert (workspace / "nine_view/nine_view_sheet.png").is_file()
+    assert (workspace / "postprocess_report.json").is_file()
+    assert not (workspace / "model.psd").exists()
+
+
+def test_real_export_and_full_resume(portrait, workspace):
+    client = OfflineClient()
+    report = run_end_to_end_pipeline(portrait, workspace, client=client)
+    assert len(report.layers) == len(client.calls) == 59
+    psd = PSDImage.open(report.psd_path)
+    assert psd.size == (64, 96)
+    layers = [s for s in psd.descendants() if not s.is_group()]
+    plan = nb.build_preset_plan(portrait)
+    assert [s.name for s in layers] == [p.name for p in reversed(plan.layers_front_to_back)]
+    assert any(layer.topil().getbbox() for layer in layers)
+    other = OfflineClient()
+    resumed = nb.run_nb3_split(other, portrait, plan, workspace)
+    assert len(resumed.skipped_cached_layers) == 59 and not other.calls
+
+
+def test_external_bridge_and_hybrid(scene, workspace, monkeypatch):
+    source = workspace / "ref.png"
+    plan = nb.build_preset_plan(source)
+    monkeypatch.delenv("SEETHROUGH_PYTHON", raising=False)
+    with pytest.raises(RuntimeError, match="SEETHROUGH_PYTHON"):
+        run_seethrough_split(source, plan, workspace)
+    run_refine_pipeline(scene, workspace)
+    script = workspace / "inference/scripts/inference_psd.py"
+    script.parent.mkdir(parents=True)
+    script.write_text(
+        "import sys, shutil, pathlib\n"
+        "assert sys.argv[1::2] == ['--input', '--output']\n"
+        "assert pathlib.Path(sys.argv[2]).name == 'ref.png'\n"
+        "shutil.copyfile('model.psd', sys.argv[4])\n", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("SEETHROUGH_PYTHON", sys.executable)
+    monkeypatch.setenv("SEETHROUGH_REPO", str(workspace))
+    monkeypatch.delenv("SEETHROUGH_ARGS", raising=False)
+    result = run_seethrough_split(source, plan, workspace / "coarse")
+    coarse, ref = load_images(result.manifest_path)
+    assert len(coarse) == len(read_manifest(scene).layers)
+    assert all(layer.rgba.shape == ref.shape for layer in coarse)
+    assert any(layer.spec.group == "Head/Eyes" for layer in coarse)
+    assert any(not layer.spec.visible for layer in coarse)
+    base = read_manifest(result.manifest_path)
+    base.layers[0].role = "body"
+    base.layers[1].role = "eye"
+    key = base.layers[0].id
+    Path(result.manifest_path).write_text(base.model_dump_json(), encoding="utf-8")
+    override = subset(source, "009_brow_l", "010_brow_r", "033_face_base")
+    override.layers_front_to_back[-1].id = key
+    fine = nb.run_nb3_split(OfflineClient(), source, override, workspace / "fine")
+    merged = merge_hybrid_layers(result.manifest_path, fine.manifest_path, workspace / "merged")
+    layers, _ = load_images(merged)
+    assert layers[0].spec.id == key and layers[0].spec.role == "face"
+    assert [s.spec.id for s in layers if s.spec.role == "eye"] == ["010_brow_r", "009_brow_l"]
+    assert [s.spec.z_index for s in layers] == list(range(len(layers)))
+    assert any("coarse" in s.spec.image_path for s in layers)
+
+
+def test_cache_parameters_and_mattes(portrait, workspace):
+    plan = subset(portrait, "033_face_base")
+    part = plan.layers_front_to_back[0]
+    client = OfflineClient()
+
+    def split(**options):
+        result = nb.run_nb3_split(client, portrait, plan, workspace, **options)
+        assert result.generated_layers == [part.id]
+        return load_images(result.manifest_path)[0][0].rgba
+
+    split()
+    part.api_image_size = "4K"
+    split()
+    assert client.calls[-1][3]["image_size"] == "4K"
+    split(image_model="another-model")
+    split(image_model="another-model", native_alpha=False)
+    assert not client.calls[-1][3]["transparent"]
+    Image.new("RGB", (64, 96), "white").save(portrait)
+    split(image_model="another-model", native_alpha=False)
+    part.blend_mode = "multiply"
+    shadow = split()
+    assert not client.calls[-1][3]["transparent"]
+    assert np.count_nonzero(shadow[..., 3]) == 1
+    Image.new("RGB", (64, 96), "black").save(portrait)
+    for mode in ("linear_dodge", "screen"):
+        part.blend_mode = mode
+        light = split()
+        assert not client.calls[-1][3]["transparent"]
+        assert np.count_nonzero(light[..., 3]) == 1
+    assert len(client.calls) == 8
+
+
+def test_external_failure_cleanup(portrait, workspace, monkeypatch):
+    plan = nb.build_preset_plan(portrait)
+    monkeypatch.setenv("SEETHROUGH_REPO", str(workspace))
+    monkeypatch.setenv("SEETHROUGH_PYTHON", str(workspace / "missing.exe"))
+    with pytest.raises(RuntimeError, match="SEETHROUGH_REPO"):
+        run_seethrough_split(portrait, plan, workspace)
+    monkeypatch.setenv("SEETHROUGH_PYTHON", sys.executable)
+    monkeypatch.setenv("SEETHROUGH_ARGS", '["--folder", "{out_dir}"]')
+    script = workspace / "inference/scripts/inference_psd.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("import sys, pathlib\nassert pathlib.Path(sys.argv[2]).is_dir()\n"
+                      "raise SystemExit(7)\n", encoding="utf-8", newline="\n")
+    with pytest.raises(RuntimeError, match="code 7"):
+        run_seethrough_split(portrait, plan, workspace)
+    assert not list(workspace.glob(".wt-*"))
+    assert not (workspace / "manifest.json").exists()

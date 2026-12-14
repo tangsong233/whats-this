@@ -81,3 +81,51 @@ def run_refine_pipeline(manifest_path, output_dir, *, enable_edge_refine=True,
         report.model_dump_json(indent=2) + "\n", encoding="utf-8", newline="\n",
     )
     return report
+
+
+def run_split_stage(client, image_path, plan, work_dir, *, backend="nb3", nine_view=False,
+                    native_alpha=True, layer_ids=None, force=False, image_model="gemini-nano-banana-3",
+                    strict_fail=False):
+    from ..splitters.base import write_json
+    from ..splitters.nb3_splitter import generate_nine_view_sheet, run_nb3_split
+    from ..splitters.seethrough_adapter import run_seethrough_split
+
+    if backend == "seethrough":
+        if layer_ids is not None or not native_alpha:
+            raise ValueError("--layers and --chroma-fallback require nb3")
+        report = run_seethrough_split(image_path, plan, work_dir)
+    elif backend == "nb3":
+        report = run_nb3_split(client, image_path, plan, work_dir, native_alpha=native_alpha,
+                               layer_ids=layer_ids, force=force, image_model=image_model,
+                               strict_fail=strict_fail)
+    else:
+        raise ValueError("unknown splitter backend")
+    if nine_view:
+        report.nine_view = generate_nine_view_sheet(
+            client, image_path, plan.recommended_crops, Path(work_dir) / "nine_view",
+            chroma_key_hex=plan.chroma_key_hex, force=force, image_model=image_model)
+    write_json(Path(work_dir) / "split_report.json", report.model_dump())
+    return report
+
+
+def run_end_to_end_pipeline(image_path, output_dir, *, client=None, mode="preset", intent="",
+                            apose=False, nine_view=False, native_alpha=True,
+                            planner_model="gemini-4-neon", image_model="gemini-nano-banana-3",
+                            enable_edge_refine=True, enable_face_clean=True,
+                            build_psd=True, max_shift=None) -> PostprocessReport:
+    from ..splitters.gemini_client import GoogleGenAIAdapter
+    from ..splitters.nb3_splitter import convert_to_apose, plan_with_gemini
+
+    if max_shift is not None and max_shift < 0:
+        raise ValueError("max_shift must be non-negative")
+    if client is None:
+        client = GoogleGenAIAdapter()
+    root = Path(output_dir)
+    if apose:
+        image_path = convert_to_apose(client, image_path, root / "apose.png", image_model=image_model)
+    plan = plan_with_gemini(client, image_path, mode=mode, intent=intent, planner_model=planner_model)
+    split = run_split_stage(client, image_path, plan, root, nine_view=nine_view,
+                            native_alpha=native_alpha, image_model=image_model, strict_fail=True)
+    return run_refine_pipeline(split.manifest_path, root, enable_edge_refine=enable_edge_refine,
+                               enable_face_clean=enable_face_clean, build_psd=build_psd,
+                               max_shift=max_shift)

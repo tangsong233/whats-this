@@ -1,0 +1,564 @@
+{
+  "_license": "MIT License - Copyright (c) 2026 sayaka-aiart (Live2D-Parts-Splitter)",
+  "templates": {
+    "normal": "Edit the reference character illustration for professional high-articulation Live2D rigging parts separation.\nTarget Part: {task}\n\nSTRICT RULES:\n1. EXACT PIXEL POSITION LOCK (DO NOT CENTER): Keep the EXACT same framing, canvas position, pixel coordinates, scale, proportions, perspective, art style, lineart weight, colors, and shading as the reference image. NEVER recenter, enlarge, shrink, crop, shift, or tilt the isolated part into the middle of the canvas — even if the part is small and off-center, it MUST remain at its exact original off-center pixel location with asymmetric empty {bg_hex} space around it.\n2. CLEAN CHROMA KEY: Completely erase ALL other parts of the character and replace every erased area with the exact same flat solid pure {bg_hex} background as the reference image.\n3. NO BACKGROUND ARTIFACTS: No drop shadows, no ambient occlusion bleeding onto the {bg_hex} background, no gradients, no vignette, no extra objects.\n4. OCCLUSION & WRAP-AROUND: {inpaint}\n",
+    "transparent": "Isolate a Live2D rigging layer from the supplied character illustration.\nTarget part: {task}\nKeep its original canvas framing, coordinates, scale, silhouette, line art, colors and shading.\nReturn only the named part on a full-canvas transparent PNG. Preserve fine edges and intended partial transparency.\nRemove all other parts. Keep the part in its original position without centering or cropping it.\nFill only the hidden regions needed for motion: {inpaint}\n",
+    "rear_hair": "Paint the hidden rear hair base for a front-view Live2D head.\nUse the reference for head position, scale, and hair colors. The requested layer is the compact hair shape behind the face and ears.\n\nShape: {task}\nHidden interior: {inpaint}\nUse softly shaded hair with uninterrupted strands inside the shape. Keep the front-facing fringe, foreground hair strands, ponytails, and accessories completely outside this layer.\nReturn the full original canvas with {background} everywhere outside the rear-hair shape.\n",
+    "multiply": "Edit the reference character illustration to generate a standalone Multiply-blend cast shadow layer for Live2D rigging.\nShadow Target: {task}\n\nSTRICT RULES:\n1. EXACT POSITION LOCK: Keep the EXACT same framing, canvas position, and scale as the reference image. Do NOT move or resize anything.\n2. PURE WHITE BACKGROUND: Output ONLY the soft anime-style cast shadow painted in subtle cool shadow tones matching the illustration's shadow palette on a 100% pure flat solid white (#FFFFFF) background.\n3. SHADOW ONLY: Completely remove all lineart, base colors, skin/cloth textures, highlights, and the chroma-key background so this image can be used directly as a Multiply (乗算) layer.\n",
+    "linear_dodge": "Edit the reference character illustration to generate a standalone Add/Screen-blend highlight layer for Live2D rigging.\nHighlight Target: {task}\n\nSTRICT RULES:\n1. EXACT POSITION LOCK: Keep the EXACT same framing, canvas position, and scale as the reference image.\n2. PURE BLACK BACKGROUND: Output ONLY the bright specular highlights / catchlights / glossy hair ring on a 100% pure flat solid black (#000000) background.\n3. HIGHLIGHT ONLY: Completely remove all lineart, base colors, shadows, and chroma-key background.\n",
+    "apose": "Redraw the character from the reference illustration in a clean, neutral front-facing Live2D rigging A-pose (standing reference sheet pose) on a flat solid pure {bg_hex} chroma-key background.\n\nSTRICT PRESERVATION RULES:\n1. EXACT ART STYLE & IDENTITY: Preserve the EXACT anime art style, lineart weight, brush texture, color palette, shading, and rendering quality of the reference image.\n2. EXACT FACE & EXPRESSION: Keep the character's EXACT face, eye shape/color, eyelashes, eyebrows, blush, and facial expression unchanged.\n3. EXACT DESIGN & DETAILS: Keep the EXACT hairstyle, hair split/gradient colors, hat, ribbons, ornaments, embroidery, patterns, buttons, lace, ruffles, tights pattern, shoes/boots, and wings/accessories with 100% fidelity. Do NOT redesign or simplify any outfit details.\n4. CLEAN LIVE2D A-POSE:\n   - Stand facing directly forward (front view, symmetrical upright posture).\n   - Lower BOTH arms naturally and angle them gently outward at about 25-35 degrees away from the torso/skirt in a relaxed A-pose, with relaxed open palms/fingers, so that NEITHER arm nor hand overlaps the collar, cape, torso, waist ribbon, or skirt.\n   - Stand both legs naturally straight and slightly apart (not crossed, not twisted), feet planted cleanly facing forward.\n   - Full body centered from head to toe with comfortable margin inside the canvas (do not crop the hat, wings, hands, or shoes).\n5. CLEAN CHROMA KEY: Place the character on a 100% flat solid pure {bg_hex} background with NO shadows, NO floor, NO gradients, and NO extra objects.\n",
+    "head_8dir": "Redraw this anime character's HEAD in a NEW 3D ROTATED POSE for a Live2D Cubism modeling angle reference sheet (do NOT copy the front-facing head!).\n\nTARGET HEAD ROTATION (Angle X = {ax_signed:+d}°, Angle Y = {ay_signed:+d}°):\n{anatomy_cues}\n\nIMPORTANT RULES:\n1. SUBSTANTIAL 3D HEAD ROTATION: You MUST visibly redraw the entire head, face contour, eyes, nose, mouth, ears, all hair, and any existing head accessories at the requested {ax_signed:+d}° / {ay_signed:+d}° 3D angle. A barely-changed front face or frozen outer hair is WRONG.\n2. AXIS DISCIPLINE: {axis_lock_rule}\n3. FIXED CAMERA & SHOULDERS: Keep the camera fixed at the same framing and keep the shoulders, collarbones, and neckline/collar facing forward — rotate ONLY the head and upper neck around the neck pivot.\n4. CHARACTER CONSISTENCY: Preserve the exact same anime art style, eye color, expression, hairstyle, and existing outfit/accessory design (do NOT add or remove any items).\n5. CLEAN BACKGROUND: Flat solid pure {bg_hex} background with no text or grid lines.\n",
+    "head_8dir_diagonal": "Synthesize a CLEAR, UNMISTAKABLE diagonal 3D head pose (Angle X = {ax_signed:+d}°, Angle Y = {ay_signed:+d}°) combining the 3 attached reference images:\n- Image 1: Neutral front view (X 0°, Y 0°).\n- Image 2: Pure horizontal turn (X {ax_signed:+d}°, Y 0°) — match its horizontal 3/4 yaw, nose/eye horizontal shift, cheek/ear foreshortening, and hair 3D parallax.\n- Image 3: Pure vertical tilt (X 0°, Y {ay_signed:+d}°) — match its vertical pitch, chin/crown perspective, and vertical eye/mouth placement.\n\nREQUIRED 3D ANATOMY:\n{anatomy_cues}\n\nRULES:\n1. CLEAR DIAGONAL SYNTHESIS: Combine Image 2's X-axis yaw with Image 3's Y-axis pitch decisively (no sideways head roll). Do NOT output a neutral front face or frozen outer hair!\n2. FIXED CAMERA & SHOULDERS: Keep the camera framing, shoulders, collarbones, and neckline/collar facing forward like Image 1 — rotate ONLY the head and upper neck.\n3. CHARACTER CONSISTENCY: Preserve the exact same anime art style, expression, hairstyle, and existing outfit/accessories (do NOT add or remove any items).\n4. CLEAN BACKGROUND: Flat solid pure {bg_hex} background with no text or grid lines.\n"
+  },
+  "back_hair_preset_id": "057_hair_back",
+  "ref8_directions": [
+    {
+      "key": "ul",
+      "label_jp": "左上",
+      "sx": -1,
+      "sy": 1,
+      "description": "turned {ax} degrees toward the VIEWER'S LEFT and tilted {ay} degrees UPWARD (looking up-left, slightly showing underside of chin)"
+    },
+    {
+      "key": "u",
+      "label_jp": "上",
+      "sx": 0,
+      "sy": 1,
+      "description": "facing straight forward horizontally (0 degrees yaw) and tilted {ay} degrees UPWARD (chin raised, looking upward, slightly showing underside of chin)"
+    },
+    {
+      "key": "ur",
+      "label_jp": "右上",
+      "sx": 1,
+      "sy": 1,
+      "description": "turned {ax} degrees toward the VIEWER'S RIGHT and tilted {ay} degrees UPWARD (looking up-right, slightly showing underside of chin)"
+    },
+    {
+      "key": "l",
+      "label_jp": "左",
+      "sx": -1,
+      "sy": 0,
+      "description": "turned {ax} degrees toward the VIEWER'S LEFT and level vertically (0 degrees pitch, 3/4 view facing viewer's left)"
+    },
+    {
+      "key": "r",
+      "label_jp": "右",
+      "sx": 1,
+      "sy": 0,
+      "description": "turned {ax} degrees toward the VIEWER'S RIGHT and level vertically (0 degrees pitch, 3/4 view facing viewer's right)"
+    },
+    {
+      "key": "dl",
+      "label_jp": "左下",
+      "sx": -1,
+      "sy": -1,
+      "description": "turned {ax} degrees toward the VIEWER'S LEFT and tilted {ay} degrees DOWNWARD (looking down-left, showing slightly more top of head/crown)"
+    },
+    {
+      "key": "d",
+      "label_jp": "下",
+      "sx": 0,
+      "sy": -1,
+      "description": "facing straight forward horizontally (0 degrees yaw) and tilted {ay} degrees DOWNWARD (chin tucked down, looking downward, showing slightly more top of head/crown)"
+    },
+    {
+      "key": "dr",
+      "label_jp": "右下",
+      "sx": 1,
+      "sy": -1,
+      "description": "turned {ax} degrees toward the VIEWER'S RIGHT and tilted {ay} degrees DOWNWARD (looking down-right, showing slightly more top of head/crown)"
+    }
+  ],
+  "ref8_diagonal_parents": {
+    "ul": [
+      "l",
+      "u"
+    ],
+    "ur": [
+      "r",
+      "u"
+    ],
+    "dl": [
+      "l",
+      "d"
+    ],
+    "dr": [
+      "r",
+      "d"
+    ]
+  },
+  "universal_59_layers_front_to_back": [
+    {
+      "id": "001_hat",
+      "name": "帽子・頭飾り",
+      "crop_source": "head_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the hat / headdress / head ribbon on top of the character's head.",
+      "inpaint_instruction": "Cleanly finish the inner rim resting against the head."
+    },
+    {
+      "id": "002_hairpins",
+      "name": "ヘアピン・前髪飾り",
+      "crop_source": "head_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the small hairpins / clips on the front bangs.",
+      "inpaint_instruction": "Erase all hair beneath them."
+    },
+    {
+      "id": "003_ahoge",
+      "name": "アホ毛・飛び出し毛",
+      "crop_source": "head_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the top stray hair strand (ahoge) or loose floating hair wisps sticking out from the top/sides of the head.",
+      "inpaint_instruction": "Extend the root slightly into the crown for bouncy independent Live2D physics."
+    },
+    {
+      "id": "004_hair_hl",
+      "name": "髪ハイライト_天使の輪",
+      "crop_source": "head_crop",
+      "blend_mode": "linear_dodge",
+      "part_task": "Generate ONLY the glossy bright hair highlight ring / specular shine band across the front bangs and crown.",
+      "inpaint_instruction": ""
+    },
+    {
+      "id": "005_bangs_center",
+      "name": "前髪_中央",
+      "crop_source": "head_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the central bangs locks falling over the center of the forehead and between the eyes, WITHOUT hairpins, hair highlights, or side locks.",
+      "inpaint_instruction": "Complete the top roots smoothly behind the hat and remove hairpins."
+    },
+    {
+      "id": "006_side_hair_l",
+      "name": "横髪_向かって左",
+      "crop_source": "head_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the face-framing side hair on the VIEWER'S LEFT. Remove every hairpin, bobby pin, crossed clip, ribbon, and other ornament, including pieces laid directly over these locks.",
+      "inpaint_instruction": "Repaint the hair hidden under each removed accessory with continuous matching strands, color, and shading. Leave no accessory outline or colored mark in the hair, and complete the roots behind the bangs and hat."
+    },
+    {
+      "id": "007_side_hair_r",
+      "name": "横髪_向かって右",
+      "crop_source": "head_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the face-framing side hair on the VIEWER'S RIGHT. Remove every hairpin, bobby pin, crossed clip, ribbon, and other ornament, including pieces laid directly over these locks.",
+      "inpaint_instruction": "Repaint the hair hidden under each removed accessory with continuous matching strands, color, and shading. Leave no accessory outline or colored mark in the hair, and complete the roots behind the bangs and hat."
+    },
+    {
+      "id": "007b_hair_crown",
+      "name": "頭頂部・側頭上部",
+      "crop_source": "head_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the top crown, hair-parting dome, and upper-left / upper-right scalp hair sitting ABOVE the bangs / air-intakes and wrapping back toward the twintail / side-tail tie roots (WITHOUT dangling front bangs tips, cheek-framing side locks, hairpins, ribbons, or the twintails themselves).",
+      "inpaint_instruction": "Smoothly complete the continuous rounded top-and-upper-side head hair cap behind the bangs roots, hairpins, and ribbons so downward Y-axis tilt, bangs sway, and twintail movement never expose a seam at the top or upper sides of the head."
+    },
+    {
+      "id": "008_shadow_bangs",
+      "name": "影_前髪落ち影",
+      "crop_source": "face_zoom",
+      "blend_mode": "multiply",
+      "part_task": "Generate ONLY the soft cast shadow that the front bangs and side hair cast onto the forehead, upper cheeks, and temples.",
+      "inpaint_instruction": ""
+    },
+    {
+      "id": "009_brow_l",
+      "name": "眉_向かって左",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the single eyebrow on the VIEWER'S LEFT side.",
+      "inpaint_instruction": "Complete the full eyebrow stroke where occluded by bangs."
+    },
+    {
+      "id": "010_brow_r",
+      "name": "眉_向かって右",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the single eyebrow on the VIEWER'S RIGHT side.",
+      "inpaint_instruction": "Complete the full eyebrow stroke where occluded by bangs."
+    },
+    {
+      "id": "011_crease_l",
+      "name": "二重線_向かって左",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the thin upper eyelid crease line above the eye on the VIEWER'S LEFT side.",
+      "inpaint_instruction": "Keep only the delicate crease line; erase lashes, eyebrows, and skin."
+    },
+    {
+      "id": "012_crease_r",
+      "name": "二重線_向かって右",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the thin upper eyelid crease line above the eye on the VIEWER'S RIGHT side.",
+      "inpaint_instruction": "Keep only the delicate crease line; erase lashes, eyebrows, and skin."
+    },
+    {
+      "id": "013_lash_upper_l",
+      "name": "上まつ毛_向かって左",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the upper eyelash arch and outer lash wing of the eye on the VIEWER'S LEFT side (WITHOUT crease, lower lash, sclera, or iris).",
+      "inpaint_instruction": "Keep crisp clean edges for blinking and eye-smile deformation."
+    },
+    {
+      "id": "014_lash_upper_r",
+      "name": "上まつ毛_向かって右",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the upper eyelash arch and outer lash wing of the eye on the VIEWER'S RIGHT side (WITHOUT crease, lower lash, sclera, or iris).",
+      "inpaint_instruction": "Keep crisp clean edges for blinking and eye-smile deformation."
+    },
+    {
+      "id": "015_lash_lower_l",
+      "name": "下まつ毛・涙袋_向かって左",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the lower eyelash line and subtle lower-lid/under-eye line of the eye on the VIEWER'S LEFT side.",
+      "inpaint_instruction": "Erase upper lash, sclera, iris, and face skin completely."
+    },
+    {
+      "id": "016_lash_lower_r",
+      "name": "下まつ毛・涙袋_向かって右",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the lower eyelash line and subtle lower-lid/under-eye line of the eye on the VIEWER'S RIGHT side.",
+      "inpaint_instruction": "Erase upper lash, sclera, iris, and face skin completely."
+    },
+    {
+      "id": "017_eye_hl_l",
+      "name": "瞳ハイライト_向かって左",
+      "crop_source": "face_zoom",
+      "blend_mode": "linear_dodge",
+      "part_task": "Generate ONLY the bright white specular catchlights and sparkles inside the eye on the VIEWER'S LEFT side.",
+      "inpaint_instruction": ""
+    },
+    {
+      "id": "018_eye_hl_r",
+      "name": "瞳ハイライト_向かって右",
+      "crop_source": "face_zoom",
+      "blend_mode": "linear_dodge",
+      "part_task": "Generate ONLY the bright white specular catchlights and sparkles inside the eye on the VIEWER'S RIGHT side.",
+      "inpaint_instruction": ""
+    },
+    {
+      "id": "019_pupil_l",
+      "name": "瞳孔_向かって左",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the central dark pupil core inside the iris of the eye on the VIEWER'S LEFT side (for pupil dilation and eye physics).",
+      "inpaint_instruction": "Keep clean oval pupil core without white catchlights or outer iris ring."
+    },
+    {
+      "id": "020_pupil_r",
+      "name": "瞳孔_向かって右",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the central dark pupil core inside the iris of the eye on the VIEWER'S RIGHT side (for pupil dilation and eye physics).",
+      "inpaint_instruction": "Keep clean oval pupil core without white catchlights or outer iris ring."
+    },
+    {
+      "id": "021_iris_l",
+      "name": "虹彩ベース_向かって左",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the colored iris disc of the eye on the VIEWER'S LEFT side, WITHOUT white catchlights or dark central pupil.",
+      "inpaint_instruction": "Complete the full oval iris smoothly behind the upper eyelashes and fill the center smoothly so the separate pupil layer can dilate."
+    },
+    {
+      "id": "022_iris_r",
+      "name": "虹彩ベース_向かって右",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the colored iris disc of the eye on the VIEWER'S RIGHT side, WITHOUT white catchlights or dark central pupil.",
+      "inpaint_instruction": "Complete the full oval iris smoothly behind the upper eyelashes and fill the center smoothly so the separate pupil layer can dilate."
+    },
+    {
+      "id": "023_sclera_l",
+      "name": "白目_向かって左",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the white sclera (with soft upper lid shadow gradient) of the eye on the VIEWER'S LEFT side.",
+      "inpaint_instruction": "Remove iris, pupil, and eyelashes cleanly; extend sclera slightly past the eyelid rim for smooth eye tracking."
+    },
+    {
+      "id": "024_sclera_r",
+      "name": "白目_向かって右",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the white sclera (with soft upper lid shadow gradient) of the eye on the VIEWER'S RIGHT side.",
+      "inpaint_instruction": "Remove iris, pupil, and eyelashes cleanly; extend sclera slightly past the eyelid rim for smooth eye tracking."
+    },
+    {
+      "id": "025_nose",
+      "name": "鼻",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the tiny nose line/dot and subtle nose shadow.",
+      "inpaint_instruction": "Keep exact scale and position for X-axis parallax."
+    },
+    {
+      "id": "026_mouth_upper_lip",
+      "name": "口_上唇ライン",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the upper lip outline curve and mouth corners.",
+      "inpaint_instruction": "Erase lower lip, teeth, tongue, inner mouth, and face skin."
+    },
+    {
+      "id": "027_mouth_lower_lip",
+      "name": "口_下唇ライン",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the lower lip outline curve and subtle lower-lip shine/shadow.",
+      "inpaint_instruction": "Erase upper lip, teeth, tongue, inner mouth, and face skin."
+    },
+    {
+      "id": "028_mouth_teeth_upper",
+      "name": "口_上の歯",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the white upper teeth strip inside the mouth.",
+      "inpaint_instruction": "Extend slightly upward by a few pixels for Live2D clipping/masking."
+    },
+    {
+      "id": "029_mouth_teeth_lower",
+      "name": "口_下の歯",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate or generate ONLY a clean subtle white lower teeth strip inside the lower mouth for wide open vowel expressions.",
+      "inpaint_instruction": "Keep soft and understated matching the art style."
+    },
+    {
+      "id": "030_mouth_tongue",
+      "name": "口_舌",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the pink tongue inside the mouth, separated from the dark back mouth cavity.",
+      "inpaint_instruction": "Complete the full rounded tongue shape smoothly so it can move independently during speech."
+    },
+    {
+      "id": "031_mouth_cavity",
+      "name": "口_口内奥",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the dark shadowed inner mouth cavity background behind the teeth and tongue.",
+      "inpaint_instruction": "Fill solidly without teeth, tongue, or outer lip lines."
+    },
+    {
+      "id": "032_blush",
+      "name": "頬チーク",
+      "crop_source": "face_zoom",
+      "blend_mode": "multiply",
+      "part_task": "Generate ONLY the soft rosy cheek blush gradients on both cheeks.",
+      "inpaint_instruction": ""
+    },
+    {
+      "id": "033_face_base",
+      "name": "顔ベース_輪郭のみ",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the character's head/face skin base (forehead to chin jawline) WITHOUT eyes, eyebrows, nose, mouth, blush, ears, hair, or neck.",
+      "inpaint_instruction": "Fill forehead, eye, and mouth areas seamlessly with smooth matching skin shading. End cleanly at the chin jawline."
+    },
+    {
+      "id": "034_ear_l",
+      "name": "耳_向かって左_X回転用",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Generate ONLY a matching anime-style human ear on the VIEWER'S LEFT side of the head at eye-to-nose height.",
+      "inpaint_instruction": "Even if hidden by hair, generate the complete ear at the anatomical position for Live2D X-axis rotation."
+    },
+    {
+      "id": "035_ear_r",
+      "name": "耳_向かって右_X回転用",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Generate ONLY a matching anime-style human ear on the VIEWER'S RIGHT side of the head at eye-to-nose height.",
+      "inpaint_instruction": "Even if hidden by hair, generate the complete ear at the anatomical position for Live2D X-axis rotation."
+    },
+    {
+      "id": "036_temple_l",
+      "name": "側頭部もみあげ_向かって左",
+      "crop_source": "head_crop",
+      "blend_mode": "normal",
+      "part_task": "Generate ONLY the inner temple/sideburn wrap-around hair layer on the VIEWER'S LEFT side between the ear and cheek.",
+      "inpaint_instruction": "Prevents gaps during X-axis head rotation."
+    },
+    {
+      "id": "037_temple_r",
+      "name": "側頭部もみあげ_向かって右",
+      "crop_source": "head_crop",
+      "blend_mode": "normal",
+      "part_task": "Generate ONLY the inner temple/sideburn wrap-around hair layer on the VIEWER'S RIGHT side between the ear and cheek.",
+      "inpaint_instruction": "Prevents gaps during X-axis head rotation."
+    },
+    {
+      "id": "038_arm_l_forearm",
+      "name": "腕_前腕・手_向かって左",
+      "crop_source": "upper_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the forearm, wrist cuff, and hand on the VIEWER'S LEFT side (from elbow to fingertips).",
+      "inpaint_instruction": "Round the elbow joint cap cleanly for seamless elbow bending."
+    },
+    {
+      "id": "039_arm_r_forearm",
+      "name": "腕_前腕・手_向かって右",
+      "crop_source": "upper_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the forearm, wrist cuff, and hand on the VIEWER'S RIGHT side (from elbow to fingertips).",
+      "inpaint_instruction": "Round the elbow joint cap cleanly for seamless elbow bending."
+    },
+    {
+      "id": "040_outer_front",
+      "name": "アウター・ケープ_表",
+      "crop_source": "upper_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the outer front garment / cape / jacket and collar bow.",
+      "inpaint_instruction": "Inpaint any area covered by raised hands or hair. Do NOT include inner lining."
+    },
+    {
+      "id": "041_shadow_neck",
+      "name": "影_首影",
+      "crop_source": "face_zoom",
+      "blend_mode": "multiply",
+      "part_task": "Generate ONLY the soft chin/head cast shadow falling onto the upper neck.",
+      "inpaint_instruction": ""
+    },
+    {
+      "id": "042_neck",
+      "name": "首・鎖骨_独立パーツ",
+      "crop_source": "face_zoom",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the character's neck and upper collarbone skin base, completely separated from the head.",
+      "inpaint_instruction": "Extend far upward behind the chin and downward behind the collar so tilting the head never exposes gaps."
+    },
+    {
+      "id": "043_arm_l_upper",
+      "name": "腕_上腕・肩_向かって左",
+      "crop_source": "upper_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the shoulder and upper arm/sleeve on the VIEWER'S LEFT side (above the elbow, WITHOUT forearm/hand).",
+      "inpaint_instruction": "Round both the shoulder cap behind the torso/cape and the lower elbow cap for gapless articulation."
+    },
+    {
+      "id": "044_arm_r_upper",
+      "name": "腕_上腕・肩_向かって右",
+      "crop_source": "upper_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the shoulder and upper arm/sleeve on the VIEWER'S RIGHT side (above the elbow, WITHOUT forearm/hand).",
+      "inpaint_instruction": "Round both the shoulder cap behind the torso/cape and the lower elbow cap for gapless articulation."
+    },
+    {
+      "id": "045_waist_ribbon",
+      "name": "腰リボン・ベルト飾り",
+      "crop_source": "upper_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the central waist bow/ribbon/belt and any hanging charms.",
+      "inpaint_instruction": "Keep crisp edges."
+    },
+    {
+      "id": "046_shadow_cape",
+      "name": "影_ケープ落ち影",
+      "crop_source": "upper_crop",
+      "blend_mode": "multiply",
+      "part_task": "Generate ONLY the soft cast shadow that the cape/collar/outer garment casts onto the torso and sleeves underneath.",
+      "inpaint_instruction": ""
+    },
+    {
+      "id": "047_torso_chest",
+      "name": "胴体_胸部・トップス上",
+      "crop_source": "upper_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the upper chest / bust portion of the central torso garment (from collarbone to under-bust/mid-torso).",
+      "inpaint_instruction": "Inpaint areas occluded by collar, ribbons, hair, or arms, and cleanly fill underarm/armpit sides for breathing and body twist."
+    },
+    {
+      "id": "048_torso_waist",
+      "name": "胴体_腹部・腰",
+      "crop_source": "upper_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the lower torso / midriff / waist section below the chest down to the hip/skirt waist line.",
+      "inpaint_instruction": "Extend slightly upward behind the chest and downward behind the waist belt/skirt for 3D body X/Z twist."
+    },
+    {
+      "id": "049_skirt_front",
+      "name": "スカート・ボトムス_表",
+      "crop_source": "lower_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the front layered skirt / pants / lower garment including decorative side ribbons.",
+      "inpaint_instruction": "Inpaint upper waist edge behind the waist ribbon."
+    },
+    {
+      "id": "050_shadow_skirt",
+      "name": "影_スカート落ち影",
+      "crop_source": "lower_crop",
+      "blend_mode": "multiply",
+      "part_task": "Generate ONLY the soft cast shadow that the skirt hem casts onto the upper leg segments.",
+      "inpaint_instruction": ""
+    },
+    {
+      "id": "051_outer_inner",
+      "name": "アウター・ケープ_裏地_X回転用",
+      "crop_source": "upper_crop",
+      "blend_mode": "normal",
+      "part_task": "Generate ONLY the shadowed inner lining of the cape/outer garment visible behind the torso during X-axis rotation.",
+      "inpaint_instruction": "Bridge smoothly behind torso/arms."
+    },
+    {
+      "id": "052_skirt_inner",
+      "name": "スカート_裏地_X回転用",
+      "crop_source": "lower_crop",
+      "blend_mode": "normal",
+      "part_task": "Generate ONLY the shadowed inner back fabric of the skirt visible behind the upper leg segments during sway/X-axis rotation.",
+      "inpaint_instruction": "Extend smoothly behind the legs."
+    },
+    {
+      "id": "053_boot_l",
+      "name": "靴・ブーツ_向かって左",
+      "crop_source": "lower_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the single shoe / boot on the VIEWER'S LEFT side.",
+      "inpaint_instruction": "Keep exact sole perspective and clean top cuff."
+    },
+    {
+      "id": "054_boot_r",
+      "name": "靴・ブーツ_向かって右",
+      "crop_source": "lower_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the single shoe / boot on the VIEWER'S RIGHT side.",
+      "inpaint_instruction": "Keep exact sole perspective and clean top cuff."
+    },
+    {
+      "id": "055_leg_l",
+      "name": "脚・タイツ_向かって左",
+      "crop_source": "lower_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the single leg (upper leg segment, knee, lower leg, legwear/socks) on the VIEWER'S LEFT side.",
+      "inpaint_instruction": "Add a small top overlap margin for 2D rigging and extend the ankle slightly into the shoe cuff."
+    },
+    {
+      "id": "056_leg_r",
+      "name": "脚・タイツ_向かって右",
+      "crop_source": "lower_crop",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY the single leg (upper leg segment, knee, lower leg, legwear/socks) on the VIEWER'S RIGHT side.",
+      "inpaint_instruction": "Add a small top overlap margin for 2D rigging and extend the ankle slightly into the shoe cuff."
+    },
+    {
+      "id": "057_hair_back",
+      "name": "後ろ髪",
+      "crop_source": "head_crop",
+      "blend_mode": "normal",
+      "part_task": "Draw one compact, rounded rear-hair base, from the rear crown to the nape. Keep its silhouette within the head's width, behind both ears. End at the upper neck just below the chin and above the shoulders, with a short, softly rounded nape edge. Omit both twintails and their roots, all long hanging hair, bangs, cheek-framing strands, clips, and ribbons.",
+      "inpaint_instruction": "Paint solid opaque hair throughout the closed silhouette, including the area hidden by the forehead, eyes, cheeks, and jaw. Carry the fill smoothly down to the nape. Preserve a continuous interior under the face, with no cutout, drawn fringe, or face-shaped opening."
+    },
+    {
+      "id": "058_back_acc",
+      "name": "背面パーツ_羽・尻尾等",
+      "crop_source": "full_body",
+      "blend_mode": "normal",
+      "part_task": "Isolate ONLY back accessories such as wings, tail, or back cape, keeping exact original angle and silhouette.",
+      "inpaint_instruction": "Extend inner roots slightly behind the back/shoulders."
+    }
+  ]
+}

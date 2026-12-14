@@ -19,7 +19,9 @@ from ..schema.project import Contract
 from ..schema.qa import QAConfig
 from ..schema.rig import RigConfig
 from ..schema.split import SplitPlan
-from ..splitters.gemini_client import GoogleGenAIAdapter
+from ..splitters.gemini_client import GoogleGenAIAdapter, OpenAICompatPlannerAdapter, _gateway_root
+from ..splitters.base import write_json
+from ..splitters.prompt_pack import build_prompt_entries, export_prompt_pack, import_layer_image
 from ..splitters.nb3_splitter import plan_with_gemini
 
 
@@ -32,11 +34,21 @@ class Conflict(Exception):
 
 
 class PanelRuntimeConfig(Contract):
+    gemini_vertexai: bool = False
+    planner_backend: Literal["gemini", "openai_compat"] = "gemini"
+    planner_base_url: str = "http://127.0.0.1:3425/v1"
+    planner_api_key: str | None = Field(default=None, repr=False, exclude=True)
+    planner_model: str = "auto/gemini-3.5-flash"
     gemini_api_key: str | None = Field(default=None, repr=False, exclude=True)
     gemini_planner_model: str = "gemini-4-neon"
     gemini_image_model: str = "gemini-nano-banana-3"
     psd2live_endpoint: str = "http://127.0.0.1:23871/mcp"
     psd2live_token: str | None = Field(default=None, repr=False, exclude=True)
+
+    @field_validator("planner_base_url")
+    @classmethod
+    def gateway(cls, value):
+        return _gateway_root(value)
 
     @field_validator("psd2live_endpoint")
     @classmethod
@@ -49,16 +61,16 @@ class PanelRuntimeConfig(Contract):
 
     def public(self):
         result = self.model_dump()
-        for key in ("gemini_api_key", "psd2live_token"):
+        for key in ("gemini_api_key", "planner_api_key", "psd2live_token"):
             value = getattr(self, key)
             result[key + "_set"] = bool(value)
             result[key + "_prefix"] = value[:6] + "..." if value and len(value) > 6 else ""
         return result
 
     def redact(self, message):
-        for key in (self.gemini_api_key, self.psd2live_token):
-            if key:
-                message = message.replace(key, "[已隐藏]")
+        keys = (self.gemini_api_key, self.planner_api_key, self.psd2live_token)
+        for key in sorted(filter(None, keys), key=len, reverse=True):
+            message = message.replace(key, "[已隐藏]")
         return message
 
 
@@ -148,15 +160,17 @@ class SessionClient:
                 clean = self.config.redact(str(exc))
                 if clean == str(exc):
                     raise
-                raise PSD2LiveError(clean) from None
+                error = PSD2LiveError if isinstance(exc, PSD2LiveError) else RuntimeError
+                raise error(clean) from None
         return call
 
 
 class PanelState:
-    def __init__(self, projects_root, *, gemini_factory=None, mcp_client_factory=None):
+    def __init__(self, projects_root, *, gemini_factory=None, mcp_client_factory=None, planner_factory=None):
         self.root = Path(projects_root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.config = PanelRuntimeConfig()
+        self.planner_factory = planner_factory
         self.gemini_factory = gemini_factory
         self.mcp_client_factory = mcp_client_factory
         self.lock = RLock()
@@ -165,27 +179,58 @@ class PanelState:
         self.listeners = set()
         self.stopping = False
 
+    def _candidate(self, updates):
+        data = {k: getattr(self.config, k) for k in PanelRuntimeConfig.model_fields}
+        updates = updates.copy()
+        for key, clear in (("planner_api_key", "clear_planner_key"),
+                           ("gemini_api_key", "clear_gemini_key"),
+                           ("psd2live_token", "clear_psd2live_token")):
+            remove = updates.pop(clear, False)
+            if type(remove) is not bool:
+                raise ValueError("清除选项必须为布尔值")
+            value = updates.get(key)
+            if remove:
+                updates[key] = None
+            elif value is None or isinstance(value, str) and not value.strip():
+                updates.pop(key, None)
+            elif isinstance(value, str):
+                updates[key] = value.strip()
+        cfg = PanelRuntimeConfig.model_validate(data | updates)
+        for value in cfg.model_dump().values():
+            if isinstance(value, str) and any(c.redact(value) != value for c in (self.config, cfg)):
+                raise ValueError("请勿在公开配置中填写密钥")
+        return cfg
+
     def configure(self, updates):
         with self.lock:
-            data = {k: getattr(self.config, k) for k in PanelRuntimeConfig.model_fields}
-            for key, clear in (("gemini_api_key", "clear_gemini_key"),
-                               ("psd2live_token", "clear_psd2live_token")):
-                remove = updates.pop(clear, False)
-                if type(remove) is not bool:
-                    raise ValueError("清除选项必须为布尔值")
-                value = updates.get(key)
-                if remove:
-                    updates[key] = None
-                elif value is None or isinstance(value, str) and not value.strip():
-                    updates.pop(key, None)
-                elif isinstance(value, str):
-                    updates[key] = value.strip()
-            cfg = PanelRuntimeConfig.model_validate(data | updates)
-            public = json.dumps(cfg.model_dump(), ensure_ascii=False)
-            if any(s and len(s) > 6 and s in public for s in (cfg.gemini_api_key, cfg.psd2live_token)):
-                raise ValueError("请勿在公开配置中填写密钥")
-            self.config = cfg
-            return cfg.public()
+            self.config = self._candidate(updates)
+            return self.config.public()
+
+    def probe_planner(self, overrides=None) -> dict:
+        updates = {} if overrides is None else overrides
+        if not isinstance(updates, dict) or updates.keys() - {
+                "planner_backend", "planner_base_url", "planner_api_key", "clear_planner_key"}:
+            raise ValueError("无效探测参数")
+        with self.lock:
+            saved = self.config
+            cfg = self._candidate(updates)
+        if cfg.planner_backend == "gemini":
+            return dict(ok=bool(cfg.gemini_api_key), backend="gemini", vertexai=cfg.gemini_vertexai,
+                        models=[cfg.gemini_planner_model], count=1,
+                        error=None if cfg.gemini_api_key else "未配置 Gemini API 密钥")
+        result = dict(backend="openai_compat", base_url=cfg.planner_base_url)
+        try:
+            client = self.planner_factory(cfg) if self.planner_factory else OpenAICompatPlannerAdapter(
+                cfg.planner_base_url, cfg.planner_api_key, max_retries=0, timeout_seconds=5.0)
+            try:
+                models = client.list_models()
+            finally:
+                client.close()
+            return dict(result, ok=True, models=[saved.redact(cfg.redact(m)) for m in models[:300]],
+                        count=len(models), error=None)
+        except Exception as exc:
+            return dict(result, ok=False, models=[], count=0,
+                        error=saved.redact(cfg.redact(str(exc) or type(exc).__name__)))
 
     def project(self, name, create=False):
         path = local_file(self.root, project_name(name))
@@ -210,6 +255,52 @@ class PanelState:
         with self.lock:
             return [j.model_dump() for j in reversed(self.jobs.values()) if not name or j.project_id == name]
 
+    @staticmethod
+    def _check_links(root):
+        if root.is_symlink() or root.is_junction():
+            raise ValueError("项目目录含链接，已拒绝执行")
+        for path in root.rglob("*"):
+            if path.is_symlink() or path.is_junction():
+                raise ValueError("项目目录含链接，已拒绝执行")
+
+    def _pack_inputs(self, root):
+        self.idle()
+        self._check_links(root)
+        source, plan = root / "source.png", root / "plan.json"
+        if not source.is_file() or not plan.is_file():
+            raise ValueError("请先上传原画并生成规划")
+        return source, SplitPlan.model_validate_json(plan.read_bytes())
+
+    @staticmethod
+    def _url(root, rel):
+        version = local_file(root, rel).stat().st_mtime_ns
+        return f"/api/projects/{root.name}/files/{quote(rel)}?v={version}"
+
+    def export_pack(self, root, layer_ids=None) -> dict:
+        with self.lock:
+            source, plan = self._pack_inputs(root)
+            if layer_ids is not None and (not isinstance(layer_ids, list)
+                                          or not all(isinstance(i, str) for i in layer_ids)):
+                raise ValueError("图层列表无效")
+            data = export_prompt_pack(source, plan, root, layer_ids=layer_ids)
+            return dict(data, zip_url=self._url(root, data["zip_path"]))
+
+    def import_layer(self, root, image_bytes, *, part_id=None, filename=None,
+                     matte_mode="auto", placement="auto") -> dict:
+        with self.lock:
+            source, plan = self._pack_inputs(root)
+            if any(v is not None and not isinstance(v, str) for v in (part_id, filename)):
+                raise ValueError("图层 ID 或文件名无效")
+            data = import_layer_image(image_bytes, source, plan, root, part_id=part_id,
+                                      filename=filename, matte_mode=matte_mode, placement=placement)
+            path = root / "split_report.json"
+            report = json.loads(path.read_bytes())
+            if report.get("backend") == "seethrough":
+                report["backend"] = "manual"
+                write_json(path, report)
+            url = self._url(root, data["layer_path"])
+            return dict(data, url=url, thumbnail_url=url + "&thumb=1")
+
     def snapshot(self, root):
         name = root.name
         result = dict(project_id=name, source=None, jobs=self.records(name)[:20])
@@ -232,12 +323,29 @@ class PanelState:
         for key in ("plan", "manifest", "split_report", "postprocess_report", "rig_report", "qa_report"):
             file = key + ".json"
             result[key] = json.loads((root / file).read_bytes()) if file in files else None
+        pack_file = "prompt_pack/prompt_pack.json"
+        if pack_file in files:
+            pack = json.loads((root / pack_file).read_bytes())
+            pack["zip_url"] = files.get("prompt_pack/prompt_pack.zip", {}).get("url")
+            pack["ref_urls"] = {k: files.get("prompt_pack/" + v, {}).get("url")
+                                for k, v in pack["references"].items()}
+            result["prompt_pack"] = pack
         failed = (result["split_report"] or {}).get("failed_layers", {})
         result["layers"] = []
         parts = (result["plan"] or {}).get("layers_front_to_back", [])
         external = (result["split_report"] or {}).get("backend") == "seethrough"
+        prompts = {}
         if external:
             parts = (result["manifest"] or {}).get("layers", [])
+        elif parts and result["source"]:
+            source = result["source"]
+            entries = build_prompt_entries(
+                SplitPlan.model_validate(result["plan"]), source["width"], source["height"],
+                rear_hair_ref_available="prompt_pack/refs/rear_hair_ref.png" in files)
+            for entry in entries:
+                meta = {k: entry[k] for k in ("crop_source", "blend_mode", "prompt_chroma", "notes", "ref_key")}
+                meta["ref_url"] = files.get(f"prompt_pack/refs/{entry['ref_key']}.png", {}).get("url")
+                prompts[entry["id"]] = meta
         for part in parts:
             key = part["id"]
             rel = part["image_path"] if external else f"layers/{key}.png"
@@ -245,7 +353,7 @@ class PanelState:
             status = "failed" if key in failed else "ready" if url else "pending"
             result["layers"].append(dict(id=key, name=part["name"], status=status,
                                          url=url, thumbnail_url=url + "&thumb=1" if url else None,
-                                         error=failed.get(key)))
+                                         error=failed.get(key), **prompts.get(key, {})))
         return result
 
     @contextmanager
@@ -287,7 +395,7 @@ class PanelState:
             job = JobRecord(project_id=root.name, action=action)
             opts = Options.model_validate(options)
             cfg = self.config
-            if any(s and len(s) > 6 and s in opts.intent for s in (cfg.gemini_api_key, cfg.psd2live_token)):
+            if cfg.redact(opts.intent) != opts.intent:
                 raise ValueError("请勿在意图中填写密钥")
             self.active = job
             self.jobs[job.job_id] = job
@@ -311,9 +419,7 @@ class PanelState:
             job.status = "running"
             update(job.action, 3, f"开始 {job.action}")
         try:
-            for path in root.rglob("*"):
-                if path.is_symlink() or path.is_junction():
-                    raise ValueError("项目目录含链接，已拒绝执行")
+            self._check_links(root)
             with ExitStack() as stack:
                 summary = self._execute(root, job.action, opts, cfg, stack, update)
             error = None
@@ -363,7 +469,7 @@ class PanelState:
                 count += 1
                 update("split", min(70, 10 + count * 60 // total), f"生成图像 · 第 {count} 次请求")
             elif method == "plan_json":
-                update("gemini", 8, "请求 Gemini 结构化分析")
+                update("gemini", 8, "请求模型结构化分析")
             else:
                 operation = args[0] if method == "call" and args else method
                 update("qa" if action == "qa" else "rig", 78, f"PSD2Live · {operation}")
@@ -374,8 +480,20 @@ class PanelState:
             else:
                 if not cfg.gemini_api_key:
                     raise ValueError("请在设置中填写 Gemini API 密钥")
-                adapter = GoogleGenAIAdapter(api_key=cfg.gemini_api_key)
-                stack.callback(adapter.client.close)
+                adapter = GoogleGenAIAdapter(api_key=cfg.gemini_api_key, vertexai=cfg.gemini_vertexai)
+            if hasattr(adapter, "close"):
+                stack.callback(adapter.close)
+            return SessionClient(adapter, cfg, activity)
+
+        compat = cfg.planner_backend == "openai_compat"
+        effective_planner_model = cfg.planner_model if compat else cfg.gemini_planner_model
+
+        def planner():
+            if not compat:
+                return gemini()
+            adapter = self.planner_factory(cfg) if self.planner_factory else OpenAICompatPlannerAdapter(
+                cfg.planner_base_url, cfg.planner_api_key)
+            stack.callback(adapter.close)
             return SessionClient(adapter, cfg, activity)
 
         def optional(name):
@@ -384,9 +502,9 @@ class PanelState:
 
         if action in ("plan", "split", "run") and not source.is_file():
             raise ValueError("请先上传原画")
-        planning = dict(mode=opt.mode, intent=opt.intent, planner_model=cfg.gemini_planner_model)
+        planning = dict(mode=opt.mode, intent=opt.intent, planner_model=effective_planner_model)
         if action == "plan" or (action == "split" and not plan_path.exists() and opt.mode == "preset"):
-            plan = plan_with_gemini(gemini() if opt.mode == "dynamic" else None, source, **planning)
+            plan = plan_with_gemini(planner() if opt.mode == "dynamic" else None, source, **planning)
             save_plan(root, plan)
             if action == "plan":
                 return {"layers": len(plan.layers_front_to_back)}
@@ -417,13 +535,13 @@ class PanelState:
         mcp = None
         if needs_rig or (action == "qa" and opt.live_repair):
             mcp = SessionClient(self._mcp(cfg, stack, 30), cfg, activity)
-        qa_cfg = QAConfig(use_visual_review=opt.use_visual_review, reviewer_model=cfg.gemini_planner_model)
+        qa_cfg = QAConfig(use_visual_review=opt.use_visual_review, reviewer_model=effective_planner_model)
         refs = dict(reference_image_path=optional("source.png"),
                     postprocess_report_path=optional("postprocess_report.json"),
                     nine_view_sheet_path=optional("nine_view/nine_view_sheet.png"))
         if action == "qa":
             report = pipeline.run_qa_stage(root, config=qa_cfg, rig_report_path=optional("rig_report.json"),
-                                           mcp_client=mcp, gemini_client=gemini() if opt.use_visual_review else None,
+                                           mcp_client=mcp, gemini_client=planner() if opt.use_visual_review else None,
                                            **refs)
             if not report.passed:
                 raise RuntimeError(report.summary)
@@ -438,10 +556,14 @@ class PanelState:
                 raise ValueError("请先精修生成或上传 PSD")
             report = pipeline.run_rig_stage(psd, root, config=rig_cfg, client=mcp, qa=opt.qa,
                                             qa_config=qa_cfg, **refs,
-                                            qa_client=gemini() if opt.qa and opt.use_visual_review else None)
+                                            qa_client=planner() if opt.qa and opt.use_visual_review else None)
             if any(item.errors for item in report.exports):
                 raise RuntimeError("部分导出失败，请查看建模报告")
             return dict(exports=len(report.exports), state=report.final_state)
+        if compat:
+            planning["planner_client"] = planner()
+            if opt.qa and opt.use_visual_review:
+                planning["qa_client"] = planner()
         report = pipeline.run_end_to_end_pipeline(
             source, root, client=gemini(), apose=opt.apose, rig=opt.rig, rig_config=rig_cfg,
             rig_client=mcp, qa=opt.qa, qa_config=qa_cfg, **planning, **images, **refine)

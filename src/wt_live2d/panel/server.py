@@ -77,8 +77,11 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError
         return raw
 
-    def obj(self, limit=2 * MB):
-        data = json.loads(self.body(limit))
+    def obj(self, limit=2 * MB, *, optional=False):
+        raw = self.body(limit)
+        if optional and not raw:
+            return {}
+        data = json.loads(raw)
         if not isinstance(data, dict):
             raise ValueError
         return data
@@ -139,21 +142,26 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(f"event: {event}\ndata: {payload}\n\n".encode())
                 self.wfile.flush()
 
-    def upload(self, root, kind):
+    def image_body(self, query=""):
         mime = self.headers.get_content_type()
-        if kind == "source":
-            if mime == "application/json":
-                data = self.obj(44 * MB)
-                encoded = data.get("base64", data.get("data"))
-                if not isinstance(encoded, str):
-                    raise ValueError
-                raw = base64.b64decode(encoded.split(",")[-1], validate=True)
-            elif mime.startswith("image/") or mime == "application/octet-stream":
-                raw = self.body(32 * MB)
-            else:
+        if mime == "application/json":
+            data = self.obj(44 * MB)
+            encoded = data.get("base64", data.get("data"))
+            if not isinstance(encoded, str):
                 raise ValueError
-            if len(raw) > 32 * MB:
-                raise TooLarge
+            raw = base64.b64decode(encoded.split(",")[-1], validate=True)
+        elif mime.startswith("image/") or mime == "application/octet-stream":
+            raw = self.body(32 * MB)
+            data = {k: v[0] for k, v in parse_qs(query, keep_blank_values=True).items()}
+        else:
+            raise ValueError
+        if len(raw) > 32 * MB:
+            raise TooLarge
+        return raw, data
+
+    def upload(self, root, kind):
+        if kind == "source":
+            raw, _ = self.image_body()
             try:
                 with Image.open(BytesIO(raw), formats=["PNG", "JPEG", "WEBP"]) as img:
                     img.verify()
@@ -223,6 +231,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(state.config.public())
         if route == ("POST", "/api/config"):
             return self.respond(state.configure(self.obj()))
+        if route == ("POST", "/api/probe/planner"):
+            return self.respond(state.probe_planner(self.obj(optional=True)))
         if route == ("POST", "/api/probe/psd2live"):
             return self.respond(state.probe_psd2live())
         if route == ("GET", "/api/events"):
@@ -255,6 +265,23 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(state.snapshot(root))
         if method == "POST" and resource in ("source", "psd"):
             return self.upload(root, resource)
+        if method == "POST" and resource in ("prompt-pack", "layers/import"):
+            if resource == "prompt-pack":
+                data = self.obj(optional=True)
+                if data.keys() - {"layer_ids"}:
+                    raise ValueError
+                return self.respond(state.export_pack(root, layer_ids=data.get("layer_ids")))
+            raw, data = self.image_body(url.query)
+            try:
+                result = state.import_layer(root, raw, part_id=data.get("part_id"), filename=data.get("filename"),
+                                            matte_mode=data.get("matte", "auto"), placement=data.get("placement", "auto"))
+            except ValidationError:
+                raise
+            except ValueError as exc:
+                if "64 million pixels" in str(exc):
+                    raise TooLarge from exc
+                return self.respond({"error": state.config.redact(str(exc))}, 400)
+            return self.respond(result)
         if method == "PUT" and resource == "plan":
             plan = SplitPlan.model_validate(self.obj())
             with state.lock:

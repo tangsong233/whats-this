@@ -17,17 +17,17 @@ from psd_tools import PSDImage
 import pytest
 
 from test_psd2live_mcp import service
-from test_qa import pose
+from test_qa import Reviewer, pose
 from test_split_pipeline import OfflineClient
 from wt_live2d.cli import main
 from wt_live2d.panel import launcher
-from wt_live2d.panel.jobs import PanelState
+from wt_live2d.panel.jobs import PanelState, PanelRuntimeConfig, SessionClient, PSD2LiveError
 from wt_live2d.panel.server import create_panel_server
 
 
 @contextmanager
-def studio(workspace, adapter):
-    state = PanelState(workspace / "projects", gemini_factory=lambda cfg: adapter)
+def studio(workspace, adapter, *, state=None):
+    state = state or PanelState(workspace / "projects", gemini_factory=lambda cfg: adapter)
     with create_panel_server(port=0, state=state) as server:
         thread = Thread(target=server.serve_forever, args=(0.02,))
         thread.start()
@@ -198,7 +198,7 @@ def test_studio_shell(panel):
         assert "script-src 'self'" in r.headers["Content-Security-Policy"]
         assert "'unsafe-inline'" not in r.headers["Content-Security-Policy"]
     assert panel.get("/static/server.py").status_code == 404
-    ids, tabs = [], []
+    ids, tabs, fields_by_id = [], [], {}
 
     class Elements(HTMLParser):
         form = None
@@ -213,15 +213,16 @@ def test_studio_shell(panel):
                 self.form = fields["id"]
             if "id" in fields:
                 ids.append(fields["id"])
+                fields_by_id[fields["id"]] = fields
             if fields.get("role") == "tab":
                 assert fields.get("aria-selected") == ("false" if tabs else "true")
                 tabs.append(fields["aria-controls"])
             if tag == "button":
-                if fields.get("id") == "shutdown":
+                if fields.get("id") in {"shutdown", "probePlanner"}:
                     assert self.form == "config" and fields.get("type") == "button"
                 submit = fields.get("id") == "run" or (
                     self.form in {"newForm", "config"} and "data-close" not in fields and "aria-pressed" not in fields
-                    and fields.get("id") != "shutdown"
+                    and fields.get("id") not in {"shutdown", "probePlanner"}
                 )
                 assert fields.get("type") == ("submit" if submit else "button")
             assert not any(k.startswith("on") or k == "style" for k in fields)
@@ -231,7 +232,14 @@ def test_studio_shell(panel):
                 assert fields["closedby"] == "any" and "aria-modal" not in fields
 
     Elements().feed(panel.get("/").text)
-    assert "shutdown" in ids
+    assert {"shutdown", "probePlanner", "plannerProbeStatus", "plannerModels", "compatPlanner",
+            "flowBar", "exportPack", "packZip", "bulkDrop", "importMany", "importMatte", "importPlacement"} <= set(ids)
+    html = panel.get("/").text
+    for name in ("gemini_vertexai", "planner_backend", "planner_base_url", "planner_api_key",
+                 "clear_planner_key", "planner_model"):
+        assert f'name="{name}"' in html
+    assert fields_by_id["plannerKey"]["type"] == "password"
+    assert fields_by_id["plannerKey"]["name"] == "planner_api_key"
     assert len(set(ids)) == len(ids)
     assert len(tabs) == 5 and set(tabs) <= set(ids)
     css = panel.get("/static/styles.css").text
@@ -464,3 +472,217 @@ def test_injected_probe_failure(workspace):
     result = state.probe_psd2live()
     assert result["reachable"] and not result["ok"] and closed.is_set()
     assert "unavailable" in result["error"] and token not in json.dumps(result)
+
+
+def test_planner_config_and_probe(workspace):
+    secrets = dict(gemini_api_key=uuid4().hex, planner_api_key=uuid4().hex, psd2live_token=uuid4().hex)
+    transient = uuid4().hex
+    calls = []
+
+    class Gateway:
+        def __init__(self, cfg):
+            self.cfg = cfg
+
+        def list_models(self):
+            if self.cfg.planner_api_key == transient:
+                raise RuntimeError("probe failed " + transient + " ".join(secrets.values()))
+            return [self.cfg.planner_api_key] + [f"model-{i}" for i in range(301)]
+
+        def close(self):
+            calls.append(self.cfg)
+
+    state = PanelState(workspace / "projects", planner_factory=Gateway)
+    with studio(workspace, None, state=state) as api:
+        create(api)
+        route = "/api/probe/planner"
+        assert api.post(route).json()["error"] == "未配置 Gemini API 密钥"
+        saved = api.post("/api/config", json=dict(secrets, gemini_vertexai=True)).raise_for_status()
+        assert saved.json()["planner_api_key_prefix"] == secrets["planner_api_key"][:6] + "..."
+        assert api.post(route).json() == dict(ok=True, backend="gemini", vertexai=True, count=1,
+                                              models=[saved.json()["gemini_planner_model"]], error=None)
+        for secret in secrets.values():
+            assert secret not in saved.text
+            assert api.post("/api/config", json={"planner_model": secret}).status_code == 400
+            assert api.post(PROJECT + "/jobs", json=dict(action="plan", intent=secret)).status_code == 400
+        for url in ("http://example.invalid/v1", "https://user:pw@example.invalid", "https://host/?key=x"):
+            for path in (route, "/api/config"):
+                assert api.post(path, json={"planner_base_url": url}).status_code == 400
+        overrides = dict(planner_backend="openai_compat", planner_base_url="https://example.invalid/v1/")
+        result = api.post(route, json=overrides).raise_for_status().json()
+        assert result["ok"] and result["count"] == 302 and len(result["models"]) == 300
+        assert calls[0].planner_api_key == secrets["planner_api_key"]
+        assert result["base_url"] == calls[0].planner_base_url == "https://example.invalid/v1"
+        failed = api.post(route, json=dict(overrides, planner_api_key=transient)).raise_for_status().json()
+        assert not failed["ok"] and "probe failed" in failed["error"] and len(calls) == 2
+        for secret in [transient, *secrets.values()]:
+            assert secret not in json.dumps([failed, result])
+        assert api.get("/api/config").json() == saved.json()
+        assert api.post("/api/config", json=dict(clear_planner_key=True)).json()["planner_api_key_set"] is False
+
+
+def test_compat_planning_review_and_run(workspace, service, monkeypatch):
+    images = OfflineClient()
+    reviewer = Reviewer(9, 9, 9)
+    closed = []
+    plans = []
+
+    class Planner:
+        def plan_json(self, model, prompt, png, schema):
+            assert model == "offline-compat"
+            if schema.__name__ == "SplitPlan":
+                plans.append(prompt)
+                return plan
+            return reviewer.plan_json(model, prompt, png, schema)
+
+        def close(self):
+            closed.append("planner")
+
+    def google(*, api_key, vertexai):
+        assert vertexai and api_key == key
+        images.close = lambda: closed.append("google")
+        return images
+
+    key = uuid4().hex
+    monkeypatch.setattr("wt_live2d.panel.jobs.GoogleGenAIAdapter", google)
+    state = PanelState(workspace / "projects", planner_factory=lambda cfg: Planner())
+    with studio(workspace, None, state=state) as api:
+        create(api)
+        source = pose(workspace)
+        service.png = source.read_bytes()
+        upload(api, source)
+        config = dict(planner_backend="openai_compat", planner_model="offline-compat",
+                      psd2live_endpoint=service.url, psd2live_token=service.token)
+        assert not api.post("/api/config", json=config).raise_for_status().json()["gemini_api_key_set"]
+        run(api, "plan")
+        plan = api.get(PROJECT + "/state").json()["plan"]
+        plan["layers_front_to_back"] = plan["layers_front_to_back"][:2]
+        run(api, "plan", mode="dynamic")
+        assert api.post(PROJECT + "/psd", content=b"8BPSmock").status_code == 200
+        run(api, "rig", qa=True, use_visual_review=True)
+        run(api, "qa", use_visual_review=True)
+        assert len(reviewer.requests) == 2 and closed == ["planner"] * 3 and not images.calls
+        api.post("/api/config", json=dict(gemini_api_key=key, gemini_vertexai=True)).raise_for_status()
+        run(api, "run", mode="dynamic", rig=True, qa=True, use_visual_review=True)
+        assert len(plans) == 2 and len(images.calls) == 2 and len(reviewer.requests) == 3
+        assert closed.count("google") == 1 and closed.count("planner") == 5
+
+
+def test_flow_upload_and_refine(panel, workspace):
+    create(panel)
+    pack, layer = PROJECT + "/prompt-pack", PROJECT + "/layers/import"
+    assert panel.post(pack).status_code == 400
+    source = pose(workspace)
+    upload(panel, source)
+    run(panel, "plan")
+    snapshot = lambda: panel.get(PROJECT + "/state").raise_for_status().json()
+    initial = snapshot()
+    part = next(p for p in initial["layers"] if p["crop_source"] != "full_body" and p["blend_mode"] == "normal")
+    assert part["prompt_chroma"] and part["notes"] and part["ref_url"] is None
+    assert panel.post(pack, json={"layer_ids": ["unknown"]}).status_code == 400
+    assert panel.post(pack, json={"layer_ids": [[1]]}).status_code == 400
+    subset = panel.post(pack, json={"layer_ids": [part["id"]]}).raise_for_status().json()
+    assert [i["id"] for i in subset["items"]] == [part["id"]]
+    full = panel.post(pack).raise_for_status().json()
+    state = snapshot()
+    assert len(full["items"]) == 59 and state["prompt_pack"]["zip_url"] == full["zip_url"]
+    assert "?v=" in full["zip_url"] and panel.get(full["zip_url"]).content.startswith(b"PK")
+    ref = state["prompt_pack"]["ref_urls"][part["ref_key"]]
+    assert next(p for p in state["layers"] if p["id"] == part["id"])["ref_url"] == ref
+    assert panel.get(ref).content.startswith(b"\x89PNG")
+    pixels = Image.new("RGB", (64, 64), full["chroma_key_hex"])
+    pixels.paste("red", (16, 16, 48, 48))
+    buf = BytesIO()
+    pixels.save(buf, "PNG")
+    raw = buf.getvalue()
+    data = "data:image/png;base64," + base64.b64encode(raw).decode()
+    for bad in (dict(part_id="unknown"), dict(filename="unknown.png"), dict(filename=123),
+                dict(part_id=part["id"], matte="bad"), dict(part_id=part["id"], placement="bad")):
+        assert panel.post(layer, json=dict(bad, data=data)).status_code == 400
+    a, b = next((a["id"], b["id"]) for a in state["layers"] for b in state["layers"]
+                if a != b and len(a["id"]) == len(b["id"]))
+    ambiguous = panel.post(layer, json=dict(filename=f"{a}-{b}.png", data=data))
+    assert ambiguous.status_code == 400 and "Ambiguous" in ambiguous.json()["error"]
+    assert panel.post(layer, json=dict(part_id=part["id"], base64="%%%")).status_code == 400
+    report = workspace / "projects/studio/split_report.json"
+    report.write_text('{"backend":"seethrough"}', encoding="utf8")
+    result = panel.post(layer, json=dict(part_id=part["id"], data=data, placement="crop")).raise_for_status().json()
+    assert result["matte_applied"] == "chroma" and result["placement"] == "crop"
+    assert panel.get(result["thumbnail_url"]).status_code == 200
+    with Image.open(BytesIO(panel.get(result["url"]).content)) as img, Image.open(source) as original:
+        assert img.size == original.size and img.getchannel("A").getextrema() == (0, 255)
+    assert snapshot()["split_report"]["backend"] == "manual" and len(snapshot()["layers"]) == 59
+    run(panel, "refine")
+    assert panel.get(PROJECT + "/files/model.psd").content.startswith(b"8BPS")
+    for mime, params in [("image/png", dict(filename=a + ".png")),
+                         ("application/octet-stream", dict(filename="任意.png", part_id=a))]:
+        r = panel.post(layer, params=params, headers={"Content-Type": mime}, content=raw)
+        assert r.raise_for_status().json()["part_id"] == a
+    assert panel.post(layer, json=dict(base64=data.split(",")[1], filename=b + ".png")).json()["part_id"] == b
+
+
+def test_flow_guards(workspace, monkeypatch):
+    state = PanelState(workspace / "projects")
+    with studio(workspace, None, state=state) as api:
+        create(api)
+        layer = PROJECT + "/layers/import"
+        for route in ("/api/probe/planner", PROJECT + "/prompt-pack", layer):
+            request = api.build_request("POST", route)
+            del request.headers["X-WT-Panel"]
+            assert api.send(request).status_code == 403
+            assert api.post(route, headers={"Origin": "https://example.invalid"}).status_code == 403
+        state.active = object()
+        assert api.post(PROJECT + "/prompt-pack").status_code == 409
+        assert api.post(layer, content=b"x", headers={"Content-Type": "image/png"}).status_code == 409
+        state.active = None
+        monkeypatch.setattr("wt_live2d.panel.server.MB", 1)
+        for mime, limit in (("image/png", 32), ("application/json", 44)):
+            assert api.post(layer, headers={"Content-Type": mime}, content=b"x" * (limit + 1)).status_code == 413
+
+
+@pytest.mark.parametrize("original,expected", [(ValueError, RuntimeError), (PSD2LiveError, PSD2LiveError)])
+def test_planner_redacted_error_type(original, expected):
+    secret = uuid4().hex
+
+    class Broken:
+        def request(self):
+            raise original("failure " + secret)
+
+    client = SessionClient(Broken(), PanelRuntimeConfig(planner_api_key=secret), lambda *_: None)
+    with pytest.raises(expected) as error:
+        client.request()
+    assert type(error.value) is expected and str(error.value) == "failure [已隐藏]"
+
+
+@pytest.mark.parametrize("kind", ["is_symlink", "is_junction"])
+def test_flow_rejects_links(workspace, monkeypatch, kind):
+    state = PanelState(workspace / "projects")
+    root = state.project("studio", True)
+    target = root / "layers"
+    target.mkdir()
+    original = getattr(Path, kind)
+    monkeypatch.setattr(Path, kind, lambda path: path == target or original(path))
+    with pytest.raises(ValueError, match="含链接"):
+        state.import_layer(root, b"invalid")
+    with pytest.raises(ValueError, match="含链接"):
+        state.export_pack(root)
+
+
+def test_probe_adapter_options(workspace, monkeypatch):
+    events = []
+
+    class Adapter:
+        def __init__(self, url, key, **options):
+            events.append((url, key, options))
+
+        def list_models(self):
+            return ["local-model"]
+
+        def close(self):
+            events.append("closed")
+
+    monkeypatch.setattr("wt_live2d.panel.jobs.OpenAICompatPlannerAdapter", Adapter)
+    state = PanelState(workspace)
+    state.configure(dict(planner_backend="openai_compat", planner_api_key=uuid4().hex))
+    assert state.probe_planner({"clear_planner_key": True})["models"] == ["local-model"]
+    assert events == [("http://127.0.0.1:3425/v1", None, dict(max_retries=0, timeout_seconds=5.0)), "closed"]
+    assert state.config.public()["planner_api_key_set"]

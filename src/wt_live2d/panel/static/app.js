@@ -133,15 +133,63 @@ $('theme').addEventListener('change', () => {
   localStorage.setItem('studio-theme', $('theme').value);
 });
 
-function settings(c) {
+let savedConfig, probeVersion = 0;
+function plannerFields() {
+  const hide = config.planner_backend.value !== 'openai_compat';
+  $('compatPlanner').hidden = $('compatPlanner').disabled = hide;
+  probeVersion++;
+  $('plannerProbeStatus').textContent = '';
+  $('plannerModels').replaceChildren();
+  $('probePlanner').disabled = false;
+}
+config.planner_backend.addEventListener('change', plannerFields);
+for (const field of ['planner_base_url', 'planner_api_key', 'clear_planner_key']) {
+  config[field].addEventListener('input', plannerFields);
+}
+$('preferences').addEventListener('close', plannerFields);
+$('probePlanner').addEventListener('click', async () => {
+  const version = ++probeVersion;
+  const status = $('plannerProbeStatus');
+  $('probePlanner').disabled = true;
+  status.textContent = '探测中…';
+  $('plannerModels').replaceChildren();
+  try {
+    const result = await api('/api/probe/planner', 'POST', {
+      planner_backend: config.planner_backend.value,
+      planner_base_url: config.planner_base_url.value,
+      planner_api_key: config.planner_api_key.value,
+      clear_planner_key: config.clear_planner_key.checked
+    });
+    if (version !== probeVersion) return;
+    if (!result.ok) throw Error(result.error);
+    $('plannerModels').replaceChildren(...result.models.map(model => new Option(model, model)));
+    status.textContent = '可用模型 ' + result.count + (result.count > 300 ? ' · 显示前 300 个' : '');
+  } catch (error) {
+    if (version === probeVersion) status.textContent = error.message;
+  } finally {
+    if (version === probeVersion) $('probePlanner').disabled = false;
+  }
+});
+
+function settings(c, updateMcp = true) {
+  savedConfig = c;
   configured = c.psd2live_token_set;
-  signal('gemini', c.gemini_api_key_set ? 'Gemini 已配置' : 'Gemini 未配置', c.gemini_api_key_set);
-  for (const k of ['gemini_planner_model', 'gemini_image_model', 'psd2live_endpoint']) config[k].value = c[k];
-  for (const k of ['gemini_api_key', 'psd2live_token']) {
+  const compat = c.planner_backend === 'openai_compat';
+  const gateway = c.planner_base_url === 'http://127.0.0.1:3425/v1' ? 'Magpie' : '兼容网关';
+  const image = c.gemini_api_key_set;
+  const label = compat ? '规划 ' + gateway + ' · NB3 ' + (image ? '已配' : '未配') :
+    image ? (c.gemini_vertexai ? 'Gemini (Vertex)' : 'Gemini 已配置') : '模型未配置';
+  signal('gemini', label, image);
+  for (const k of ['planner_backend', 'planner_base_url', 'planner_model',
+    'gemini_planner_model', 'gemini_image_model', 'psd2live_endpoint']) config[k].value = c[k];
+  config.gemini_vertexai.checked = c.gemini_vertexai;
+  config.clear_planner_key.checked = false;
+  plannerFields();
+  for (const k of ['gemini_api_key', 'planner_api_key', 'psd2live_token']) {
     config[k].placeholder = c[k + '_prefix'] || (c[k + '_set'] ? '已配置' : '未设置');
   }
   config.clear_gemini_key.checked = config.clear_psd2live_token.checked = false;
-  signal('mcp', c.psd2live_token_set ? 'PSD2Live 待检测' : 'PSD2Live 未配置', null);
+  if (updateMcp) signal('mcp', c.psd2live_token_set ? 'PSD2Live 待检测' : 'PSD2Live 未配置', null);
 }
 
 async function probe(manual = false) {
@@ -161,7 +209,10 @@ $('probe').addEventListener('click', () => probe(true));
 const probeTimer = setInterval(() => {
   if (configured && !document.hidden && !active) probe();
 }, 30000);
-$('settings').addEventListener('click', () => $('preferences').showModal());
+$('settings').addEventListener('click', () => {
+  if (savedConfig) settings(savedConfig, false);
+  $('preferences').showModal();
+});
 let stream;
 $('shutdown').addEventListener('click', async () => {
   if (!confirm('确定停止本地控制面板服务吗？正在运行的任务不会被强行中断。')) return;
@@ -181,7 +232,8 @@ $('shutdown').addEventListener('click', async () => {
 $('config').addEventListener('submit', e => {
   e.preventDefault();
   const data = Object.fromEntries(new FormData(e.target));
-  for (const name of ['clear_gemini_key', 'clear_psd2live_token']) data[name] = config[name].checked;
+  for (const name of ['gemini_vertexai', 'clear_gemini_key', 'clear_psd2live_token']) data[name] = config[name].checked;
+  if (!$('compatPlanner').disabled) data.clear_planner_key = config.clear_planner_key.checked;
   api('/api/config', 'POST', data).then(c => {
     settings(c);
     $('preferences').close();
@@ -236,7 +288,11 @@ function availability() {
   const locked = !current || !!active || uploading;
   for (const id of ['run','drop','choosePsd']) $(id).disabled = locked;
   $('create').disabled = uploading;
+  for (const button of all('#flowBar button, .import-one')) {
+    button.disabled = locked || !state.plan || !state.source;
+  }
   $('save').disabled = locked || !state.plan;
+  $('exportPack').textContent = '导出提示词包' + (selected.size ? ' (' + selected.size + ')' : '');
   $('redraw').disabled = locked || !selected.size || state.split_report?.backend === 'seethrough';
   $('redraw').textContent = '重绘所选图层' + (selected.size ? ' (' + selected.size + ')' : '');
   $('projects').disabled = uploading || !$('projects').value;
@@ -325,6 +381,7 @@ async function projects(preferred) {
 }
 
 async function switchProject(id) {
+  $('flowStatus').textContent = '';
   current = $('projects').value = id;
   localStorage.setItem('studio-project', id);
   selected.clear();
@@ -509,7 +566,92 @@ $('zoom').addEventListener('click', () => {
   $('zoom').textContent = $('large').classList.toggle('actual') ? '适应窗口' : '原始尺寸';
 });
 
+async function copyPrompt(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const buffer = node('textarea', text, 'copy-buffer');
+    document.body.append(buffer);
+    try {
+      buffer.select();
+      if (!document.execCommand('copy')) throw Error('复制失败，请检查浏览器权限');
+    } finally { buffer.remove(); }
+  }
+  notice('提示词已复制');
+}
+
+async function flowTask(task) {
+  if (uploading || active || !current) return;
+  if (dirty) return notice('请先保存裁切框', true);
+  uploading = true;
+  availability();
+  try {
+    await task();
+    await refresh();
+  } catch (error) {
+    handle(error);
+  } finally {
+    uploading = false;
+    availability();
+  }
+}
+$('exportPack').addEventListener('click', () => flowTask(async () => {
+  const result = await api(path('prompt-pack'), 'POST', selected.size ? {layer_ids: [...selected]} : {});
+  $('flowStatus').textContent = '已导出 ' + result.items.length + ' 层 · 在网页端上传对应参考图，复制提示词生成图片。';
+}));
+
+function importImages(list, partId) {
+  const images = Array.from(list);
+  if (!images.length) return;
+  if (partId && images.length !== 1) return notice('单个图层请只拖入一张图片', true);
+  flowTask(async () => {
+    const params = new URLSearchParams({matte: $('importMatte').value, placement: $('importPlacement').value});
+    if (partId) params.set('part_id', partId);
+    const errors = [];
+    let done = 0;
+    for (const file of images) {
+      $('flowStatus').textContent = '正在导入 ' + (++done) + ' / ' + images.length;
+      params.set('filename', file.name);
+      try {
+        await api(path('layers/import?') + params, 'POST', file);
+      } catch (error) { errors.push(file.name + ' · ' + error.message); }
+    }
+    const summary = '导入成功 ' + (done - errors.length) + ' · 失败 ' + errors.length;
+    $('flowStatus').textContent = [summary, ...errors].join('\n');
+    notice(summary, errors.length > 0);
+  });
+}
+
+function chooseLayers(partId) {
+  const picker = $('layerFiles');
+  picker.value = '';
+  picker.multiple = !partId;
+  picker.onchange = () => importImages(picker.files, partId);
+  picker.click();
+}
+function dropLayers(target, partId) {
+  target.addEventListener('dragover', e => {
+    e.preventDefault();
+    if (!active && !uploading) target.classList.add('over');
+  });
+  target.addEventListener('dragleave', e => {
+    if (!target.contains(e.relatedTarget)) target.classList.remove('over');
+  });
+  target.addEventListener('drop', e => {
+    e.preventDefault();
+    target.classList.remove('over');
+    importImages(e.dataTransfer.files, partId);
+  });
+}
+for (const id of ['importMany', 'bulkDrop']) $(id).addEventListener('click', () => chooseLayers());
+dropLayers($('bulkDrop'));
+
 function layerList() {
+  const zip = state.prompt_pack?.zip_url;
+  $('packZip').hidden = !zip;
+  if (zip) $('packZip').href = zip + '&download=1';
+  else $('packZip').removeAttribute('href');
+  $('flowBar').hidden = state.split_report?.backend === 'seethrough';
   const rows = (state.layers || []).filter(p => matches(p,'layerSearch') &&
     (!$('filter').value || p.status === $('filter').value));
   $('grid').replaceChildren(...rows.map(p => {
@@ -526,6 +668,19 @@ function layerList() {
     const status = {ready:'已生成', pending:'待生成', failed:'失败'}[p.status];
     card.append(preview(p.thumbnail_url,p.name,true,p.url),label,node('small',p.id + ' · ' + status));
     if (p.error) card.append(node('p',p.error,'warning'));
+    if (p.prompt_chroma && !checkbox.disabled) {
+      dropLayers(card, p.id);
+      const actions = node('div', null, 'card-actions');
+      const copy = node('button', '复制词'), load = node('button', '导入', 'import-one');
+      copy.title = p.notes;
+      copy.addEventListener('click', () => copyPrompt(p.prompt_chroma).catch(handle));
+      load.addEventListener('click', () => chooseLayers(p.id));
+      load.disabled = !!active || uploading;
+      actions.append(copy);
+      if (p.ref_url) actions.append(link({url: p.ref_url}, '参考图', false));
+      actions.append(load);
+      card.append(actions);
+    }
     return card;
   }));
   if (!rows.length) $('grid').append(node('p','没有可显示的图层'));

@@ -21,7 +21,11 @@ Windows 下可用项目虚拟环境的 `.venv\Scripts\pythonw.exe` 打开 `tools
 设置中填写本机 MCP 地址和令牌后测试连接，选择导出目标与质检，查看姿态拼图、损失报告和回滚记录。
 独立质检读取已有建模渲染。实时日志通过 SSE 更新，所有项目共用一个执行槽。
 密钥和令牌只在本次服务进程中保留，留空沿用，勾选清除后保存可移除。
-预设规划可离线运行，动态规划、NB3、九向图、A-Pose 和视觉审片会向 Gemini 发送相应素材。
+预设规划可离线运行。动态规划与「AI 视觉审片」会把素材发送给所选规划后端。NB3、九向图和 A-Pose 仍使用 Gemini。
+
+在「工作室设置」选择 OpenAI 兼容网关，填写地址和可选密钥，点「探测网关模型」可在保存前查看模型列表。选择支持图像输入和结构化输出的模型后保存。使用网关单独规划或审片无需 Gemini 密钥。使用 Vertex AI Express 时，勾选对应开关并填写该通道的 Gemini 密钥。面板配置与 CLI 环境变量分开管理。
+
+用 Flow 或其他网页工具拆件时，先保存规划，在「分层与重绘」导出提示词包并下载 ZIP。勾选图层可仅导出所选提示词，未勾选则导出全部。上传卡片对应的参考图，用「复制词」取得提示词。将结果拖到对应卡片可直接指定图层，批量导入则按包内的图层 ID 命名。绿幕裁切图通常用自动识别，必要时选「强制绿幕」和「按裁切框还原」。导入会更新清单，可直接执行「精修」生成 `model.psd`。
 
 Phase 1 在本地对齐分层 PNG、回填可见区域原色、清理边缘和脸部，导出分组 PSD 与质检结果。无需 API 密钥。
 
@@ -73,6 +77,25 @@ wt-live2d plan --image work/character.png --out work/demo --mode preset
 ```
 
 此命令不需要密钥，生成 `plan.json`，不调用模型。计划按从前到后排列，导出清单按从底到顶编号。裁切框中心 x、y 分别除以画布宽、高，正方形边长除以画布长边。自动框根据透明区域或白底前景估算，半身像和特殊构图建议先检查四个框。
+
+### CLI 规划后端与网页拆件
+
+PowerShell 中使用本机 Magpie 的示例（远程网关须用 HTTPS）。`WT_PLANNER_API_KEY` 仅在网关需要鉴权时设置。切换回 Google 时将 `WT_PLANNER_BACKEND` 设为 `gemini` 并移除 `WT_PLANNER_MODEL` 覆盖。设置 `$env:GEMINI_VERTEXAI="1"` 可为 Google 请求启用 Vertex AI Express，设为 `0` 关闭。
+
+```powershell
+$env:WT_PLANNER_BACKEND="openai_compat"
+$env:WT_PLANNER_BASE_URL="http://127.0.0.1:3425/v1"
+$env:WT_PLANNER_MODEL="auto/gemini-3.5-flash"
+wt-live2d plan --image work/character.png --out work/demo --mode dynamic
+```
+
+沿用上面的预设或动态规划，解压 `work/demo/prompt_pack/prompt_pack.zip`，按 `prompts.md` 配合参考图生成图片。下面的 `001_hat` 是预设示例，文件名不匹配时可加 `--part-id 图层ID`。
+
+```powershell
+wt-live2d export-prompt-pack --image work/character.png --plan work/demo/plan.json --out work/demo
+wt-live2d import-layer --image work/character.png --plan work/demo/plan.json --out work/demo --file work/001_hat.png --matte auto --placement auto
+wt-live2d refine --manifest work/demo/manifest.json --out work/demo
+```
 
 ### Gemini 生成
 
@@ -164,6 +187,6 @@ $env:PYTHONDONTWRITEBYTECODE = "1"
 & .\.venv\Scripts\python.exe -m wt_live2d.cli run --image portrait.png --out outputs/full --rig --qa
 ```
 
-`--qa` 默认只做硬指标检查。建模时需保留姿态渲染。`rig` 或 `run --rig` 加 `--qa-visual-review` 会自动启用 QA，并向 Gemini 发送拼图、可用参考图和诊断。单独执行 `qa` 时用 `--visual-review` 开启审片，默认要求审片通过且分数至少 7.5。仅当需要在当前打开的工程上尝试修复时才给单独的 `qa` 指定 `--endpoint`，先确认服务中打开的工程与渲染匹配。
+`--qa` 默认只做硬指标检查。建模时需保留姿态渲染。`rig` 或 `run --rig` 加 `--qa-visual-review` 会自动启用 QA，并向所选规划后端发送拼图、可用参考图和诊断。单独执行 `qa` 时用 `--visual-review` 开启审片，默认要求审片通过且分数至少 7.5。仅当需要在当前打开的工程上尝试修复时才给单独的 `qa` 指定 `--endpoint`，先确认服务中打开的工程与渲染匹配。
 
 修复需要 MCP 连接和审片建议，Python 调用也可传入 `repair_planner`。没有建议时直接结束。默认最多修复两次，共评估三轮。`qa --max-repair-rounds` 接受 0 到 5，设为 0 只评估。修复前建立检查点并预览，编辑失败或复查退化会尝试回滚并停止。串联建模时，保留的修复会按原配置重新保存工程和导出。独立 `qa` 命令不自动覆盖工程文件或导出物。

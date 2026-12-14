@@ -80,7 +80,7 @@
         </fieldset>
         <fieldset data-for="run rig qa" id="review">
           <legend>质检</legend>
-          <label><input name="use_visual_review" type="checkbox">Gemini 视觉审片</label>
+          <label><input name="use_visual_review" type="checkbox">AI 视觉审片</label>
           <label data-for="qa"><input name="live_repair" type="checkbox">连接 MCP 在线修复</label>
         </fieldset>
       </div>
@@ -110,6 +110,19 @@
       <div id="planTable"></div>
     </div></section>
     <section role="tabpanel" id="layers" hidden="until-found"><div class="pane">
+      <section id="flowBar" class="stack" aria-labelledby="flowTitle">
+        <h3 id="flowTitle">Flow / 网页端拆件</h3>
+        <div class="row">
+          <button type="button" id="exportPack">导出提示词包</button>
+          <a id="packZip" class="link" download hidden>下载提示词包 (.zip)</a>
+          <label>抠图<select id="importMatte"><option value="auto">自动识别</option><option value="chroma">强制绿幕</option><option value="alpha">保留透明</option><option value="raw">原样</option></select></label>
+          <label>坐标对齐<select id="importPlacement"><option value="auto">自动识别</option><option value="crop">按裁切框还原</option><option value="canvas">整图画布</option></select></label>
+          <button type="button" id="importMany">批量导入图层</button>
+          <input id="layerFiles" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
+        </div>
+        <button type="button" id="bulkDrop" class="drop">拖入或选择多张图片，按文件名匹配图层 ID</button>
+        <small id="flowStatus" role="status"></small>
+      </section>
       <div class="row"><search><input type="search" id="layerSearch" aria-label="搜索分层" placeholder="搜索图层"></search>
         <select id="filter" aria-label="按状态筛选"><option value="">全部状态</option><option value="ready">已生成</option><option value="pending">待生成</option><option value="failed">失败</option></select>
         <button type="button" id="redraw">重绘所选图层</button></div>
@@ -142,11 +155,29 @@
 <dialog id="preferences" closedby="any" aria-labelledby="prefTitle">
   <form id="config" class="stack" autocomplete="off">
     <div class="row"><h2 id="prefTitle">工作室设置</h2><span class="grow"></span><button type="button" data-close>关闭</button></div>
+    <h3>外观与环境</h3>
     <label>外观<select id="theme"><option value="auto">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
     <p id="env"></p><small>凭据仅保留在服务进程内存中。留空保持原值。</small>
+    <h3>规划与视觉审图后端</h3>
+    <label>服务<select name="planner_backend">
+      <option value="gemini">Google Gemini</option>
+      <option value="openai_compat">OpenAI 兼容网关，如 Magpie</option>
+    </select></label>
+    <fieldset id="compatPlanner" hidden disabled>
+      <label>网关地址<input name="planner_base_url" type="url" required></label>
+      <label for="plannerKey">网关密钥（可选）</label>
+      <div class="secret"><input id="plannerKey" name="planner_api_key" type="password" autocomplete="new-password"><button type="button" aria-pressed="false">显示</button></div>
+      <label><input type="checkbox" name="clear_planner_key">清除网关密钥</label>
+      <label>规划与审图模型<input name="planner_model" list="plannerModels" required></label>
+      <datalist id="plannerModels"></datalist>
+      <div class="row"><button type="button" id="probePlanner">探测网关模型</button>
+        <small id="plannerProbeStatus" role="status"></small></div>
+    </fieldset>
+    <h3>Gemini NB3 与 PSD2Live</h3>
+    <label><input type="checkbox" name="gemini_vertexai">使用 Vertex AI Express 通道</label>
     <label for="key">Gemini API 密钥</label><div class="secret"><input type="password" id="key" name="gemini_api_key" autocomplete="new-password"><button type="button" aria-pressed="false">显示</button></div>
     <label><input type="checkbox" name="clear_gemini_key">清除 Gemini 密钥</label>
-    <label>规划模型<input name="gemini_planner_model" required></label>
+    <label>Gemini 规划模型（仅 Google Gemini 后端）<input name="gemini_planner_model" required></label>
     <label>图像模型<input name="gemini_image_model" required></label>
     <label>PSD2Live 本机 MCP 地址<input name="psd2live_endpoint" type="url" required></label>
     <label for="token">MCP 令牌</label><div class="secret"><input type="password" id="token" name="psd2live_token" autocomplete="new-password"><button type="button" aria-pressed="false">显示</button></div>

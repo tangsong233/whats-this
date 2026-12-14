@@ -142,6 +142,29 @@ dialog::backdrop { background: rgb(10 14 20 / 55%); }
 .qa-document h2 { margin-block: 24px 10px; }
 .qa-document img { max-width: 100%; }
 .qa-document pre { height: auto; margin-top: 12px; }
+#preferences { max-height: 88dvh; overflow: auto; }
+#config h3 { padding-top: 14px; border-top: 1px solid var(--line); }
+#compatPlanner { padding: 0; }
+#config, #compatPlanner, #flowBar { grid-template-columns: minmax(0,1fr); }
+#plannerProbeStatus, #flowStatus, #grid figure, #env { overflow-wrap: anywhere; }
+#plannerProbeStatus { flex: 1 1 120px; }
+#flowBar { padding: 14px; border: 1px solid var(--line); background: var(--paper); }
+#flowBar .row { align-items: end; }
+#bulkDrop { min-height: 52px; white-space: normal; }
+#flowStatus { white-space: pre-line; max-height: 10em; overflow: auto; }
+#flowStatus:empty { display: none; }
+#grid figure { display: flex; flex-direction: column; }
+#grid figure.over { outline: 2px solid var(--blue); outline-offset: 4px; }
+.card-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: auto; padding-top: 8px; font-size: 13px; }
+.card-actions button, .card-actions a { padding: 5px 7px; }
+.card-actions a {
+  border: 1px solid var(--line); border-radius: 5px; background: var(--paper);
+  text-decoration: none; font-weight: 550; white-space: nowrap; color: var(--blue);
+}
+.card-actions a:hover { border-color: var(--blue); }
+.card-actions button:last-child { margin-left: auto; }
+.copy-buffer { position: fixed; inset: 0 auto auto 0; opacity: 0; }
+
 @media (max-width: 960px) {
   .drawing { grid-template-columns: minmax(0,1fr); }
   #boxes { grid-template-columns: repeat(auto-fit,minmax(min(222px,100%),1fr)); }
@@ -156,7 +179,8 @@ dialog::backdrop { background: rgb(10 14 20 / 55%); }
   header .signal::before { flex: none; }
   .brand { border-right: 0; padding-right: 0; margin-right: 0; width: 100%; }
   #projects { flex: 1 0 60%; max-width: none; }
-  nav { padding: 0 14px; gap: 20px; }
+  nav { padding: 0 14px; gap: 0 12px; flex-wrap: wrap; }
+  [role=tab] { padding-block: 10px; font-size: 13px; }
   main { display: block; }
   #controls { height: auto; }
   .scroll { max-height: none; overflow: visible; }

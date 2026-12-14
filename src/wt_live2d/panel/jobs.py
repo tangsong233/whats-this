@@ -8,13 +8,14 @@ from queue import Queue
 import re
 from threading import RLock, Thread
 from typing import Literal
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 from uuid import uuid4
 
 from PIL import Image
 from pydantic import Field, field_validator
 
 from ..orchestrator import pipeline
+from ..rigging import psd2live_mcp
 from ..rigging.psd2live_mcp import PSD2LiveMCPClient, PSD2LiveError
 from ..schema.project import Contract
 from ..schema.qa import QAConfig
@@ -56,9 +57,7 @@ class PanelRuntimeConfig(Contract):
     @field_validator("psd2live_endpoint")
     @classmethod
     def local_endpoint(cls, value):
-        url = urlsplit(value)
-        if (url.scheme != "http" or url.hostname not in ("localhost", "127.0.0.1", "::1")
-                or url.username is not None or url.query or url.fragment or not url.port):
+        if not psd2live_mcp.is_local_mcp_endpoint(value):
             raise ValueError("请填写本机 HTTP MCP 地址和端口")
         return value
 
@@ -196,6 +195,13 @@ class PanelState:
         if isinstance(prefs, dict):
             for key in self.config.model_dump().keys() & prefs.keys():
                 self._initial_value(key, prefs[key])
+        if load_env and self.config.psd2live_token is None:
+            endpoint, token = psd2live_mcp.discover_local_psd2live_mcp()
+            if token:
+                self._initial_value("psd2live_token", token)
+            if (endpoint and not os.getenv("PSD2LIVE_MCP_ENDPOINT", "").strip()
+                    and not (isinstance(prefs, dict) and "psd2live_endpoint" in prefs)):
+                self._initial_value("psd2live_endpoint", endpoint)
         self.planner_factory = planner_factory
         self.gemini_factory = gemini_factory
         self.mcp_client_factory = mcp_client_factory
@@ -503,6 +509,21 @@ class PanelState:
         if hasattr(client, "close"):
             stack.callback(client.close)
         return client
+
+    def discover_psd2live(self) -> dict:
+        endpoint, token = psd2live_mcp.discover_local_psd2live_mcp()
+        with self.lock:
+            if not token:
+                return dict(found=False, config=self.config.public(), probe=None,
+                            error="未检测到本机 PSD2Live MCP 令牌，请先打开 PSD2Live 并在设置中开启 MCP")
+            updates = {"psd2live_token": token}
+            if endpoint:
+                updates["psd2live_endpoint"] = endpoint
+            config = self._candidate(updates)
+            if endpoint:
+                write_json(self._settings_path(), config.model_dump())
+            self.config = config
+        return dict(found=True, config=config.public(), probe=self.probe_psd2live(), error=None)
 
     def probe_psd2live(self):
         cfg = self.config

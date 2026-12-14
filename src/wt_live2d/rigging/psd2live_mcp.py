@@ -4,13 +4,78 @@ import base64
 from dataclasses import dataclass
 import json
 import os
+from pathlib import Path
+import re
+import sys
 import time
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
 
 from ..schema.rig import EditStep, PreviewDiagnostics, RigConfig, RigRunReport
+
+def decode_java_prefs(value: str) -> str:
+    def unescape(match):
+        digits = match.group(1)
+        return chr(int(digits, 16)) if digits else match[0][1].upper()
+
+    return re.sub(r"/(?:u([0-9a-fA-F]{4})|.)", unescape, value, flags=re.DOTALL)
+
+
+def is_local_mcp_endpoint(value: str) -> bool:
+    # Match the entire authority to avoid ambiguous userinfo and bracket suffixes.
+    if not isinstance(value, str) or re.search(r"[\s\\?#\x00-\x1f\x7f]", value):
+        return False
+    try:
+        url = urlsplit(value)
+        return (url.scheme == "http" and bool(url.port)
+                and bool(re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\]):[0-9]+",
+                                      url.netloc, re.ASCII | re.IGNORECASE)))
+    except ValueError:
+        return False
+
+
+def _read_agent_pref(name):
+    import winreg
+
+    key = r"Software\JavaSoft\Prefs\io\github\psd2live\agent"
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as agent:
+        return winreg.QueryValueEx(agent, name)[0]
+
+
+def discover_local_psd2live_mcp(*, runtime_path=None, reg_reader=None) -> tuple[str | None, str | None]:
+    endpoint = None
+    try:
+        path = (Path(runtime_path) if runtime_path is not None
+                else Path.home() / ".psd2live" / "mcp-runtime.json")
+        if not any(p.is_symlink() or p.is_junction() for p in (path.parent, path)) and path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and is_local_mcp_endpoint(data.get("endpoint")):
+                endpoint = data["endpoint"]
+    except (OSError, ValueError, TypeError, RuntimeError):
+        pass  # Missing or malformed runtime data still permits the port fallback.
+
+    if reg_reader is None:
+        if sys.platform != "win32":
+            return endpoint, None
+        reg_reader = _read_agent_pref
+
+    def read(name):
+        try:
+            value = reg_reader(name)
+            return decode_java_prefs(value).strip() if isinstance(value, str) else ""
+        except (OSError, ValueError, KeyError, ImportError):
+            return ""
+
+    token = read("agent_mcp_bearer_token")
+    if not endpoint:
+        port = read("agent_mcp_port")
+        if re.fullmatch(r"[0-9]{4,5}", port) and 1024 <= int(port) <= 65535:
+            endpoint = f"http://127.0.0.1:{int(port)}/mcp"
+    return endpoint, token or None
+
 
 _DIRECT = {
     "workspace_overview", "workspace_inspect", "workspace_list_operations",
@@ -104,8 +169,16 @@ def _decode(operation, result):
 class PSD2LiveMCPClient:
     def __init__(self, endpoint=None, token=None, *, timeout_seconds=30.0,
                  job_poll_timeout_ms=20000, max_job_wait_seconds=180.0):
-        self.endpoint = endpoint or os.getenv("PSD2LIVE_MCP_ENDPOINT") or "http://127.0.0.1:23871/mcp"
-        token = os.getenv("PSD2LIVE_MCP_TOKEN") if token is None else token
+        endpoint = endpoint or os.getenv("PSD2LIVE_MCP_ENDPOINT", "").strip()
+        local_token = None
+        if token is None:
+            token = os.getenv("PSD2LIVE_MCP_TOKEN", "").strip()
+            if not token and (not endpoint or is_local_mcp_endpoint(endpoint)):
+                local_endpoint, local_token = discover_local_psd2live_mcp()
+                endpoint = endpoint or local_endpoint
+        self.endpoint = endpoint or "http://127.0.0.1:23871/mcp"
+        if local_token and is_local_mcp_endpoint(self.endpoint):
+            token = local_token
         if not token or not token.strip():
             raise PSD2LiveConfigError("PSD2LIVE_MCP_TOKEN is required")
         self._config = RigConfig(timeout_seconds=timeout_seconds,

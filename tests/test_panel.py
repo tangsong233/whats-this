@@ -23,6 +23,7 @@ from wt_live2d.cli import main
 from wt_live2d.panel import launcher
 from wt_live2d.panel.jobs import PanelState, PanelRuntimeConfig, SessionClient, PSD2LiveError
 from wt_live2d.panel.server import create_panel_server
+from wt_live2d.rigging import psd2live_mcp
 
 
 @pytest.fixture(autouse=True)
@@ -192,6 +193,47 @@ def test_launcher_assets():
             assert icon.ico.getimage(size).size == size
 
 
+def test_studio_startup_discovery(workspace, monkeypatch):
+    url = "http://localhost:12345/mcp"
+    token = uuid4().hex
+    monkeypatch.setattr(psd2live_mcp, "discover_local_psd2live_mcp", lambda: (url, token))
+    state = PanelState(workspace)
+    assert state.config.psd2live_token == token
+    assert state.config.psd2live_endpoint == url
+    settings = workspace / ".studio_settings.json"
+    assert not settings.exists()
+    saved = "http://127.0.0.1:4567/mcp"
+    state.configure({"psd2live_endpoint": saved})
+    assert token not in settings.read_text(encoding="utf-8")
+    assert "psd2live_token" not in json.loads(settings.read_bytes())
+    assert PanelState(workspace).config.psd2live_endpoint == saved
+    assert PanelState(workspace, load_env=False).config.psd2live_token is None
+    monkeypatch.setenv("PSD2LIVE_MCP_ENDPOINT", saved)
+    assert PanelState(workspace / "env").config.psd2live_endpoint == saved
+
+
+def test_discover_route(workspace, monkeypatch, service):
+    state = PanelState(workspace, load_env=False)
+    route = "/api/discover/psd2live"
+    with studio(workspace, None, state=state) as api:
+        request = api.build_request("POST", route)
+        del request.headers["X-WT-Panel"]
+        assert api.send(request).status_code == 403
+        assert api.post(route, headers={"Origin": "https://example.org"}).status_code == 403
+        missing = api.post(route).json()
+        assert missing["found"] is False and missing["probe"] is None
+        assert "未检测到" in missing["error"]
+        monkeypatch.setattr(psd2live_mcp, "discover_local_psd2live_mcp", lambda: (service.url, service.token))
+        result = api.post(route).json()
+        assert result["found"] is True and result["error"] is None
+        assert result["probe"]["ok"] and result["probe"]["mode"] == service.mode
+        assert result["config"]["psd2live_token_set"]
+        assert service.token not in json.dumps(result)
+        stored = (workspace / ".studio_settings.json").read_text(encoding="utf-8")
+        assert json.loads(stored)["psd2live_endpoint"] == service.url
+        assert service.token not in stored and "psd2live_token" not in stored
+
+
 def test_studio_shell(panel):
     with pytest.raises(SystemExit) as result:
         main(["panel", "--help"])
@@ -226,11 +268,11 @@ def test_studio_shell(panel):
                 assert fields.get("aria-selected") == ("false" if tabs else "true")
                 tabs.append(fields["aria-controls"])
             if tag == "button":
-                if fields.get("id") in {"shutdown", "probePlanner"}:
+                if fields.get("id") in {"shutdown", "probePlanner", "discoverMcp"}:
                     assert self.form == "config" and fields.get("type") == "button"
                 submit = fields.get("id") == "run" or (
                     self.form in {"newForm", "config"} and "data-close" not in fields and "aria-pressed" not in fields
-                    and fields.get("id") not in {"shutdown", "probePlanner"}
+                    and fields.get("id") not in {"shutdown", "probePlanner", "discoverMcp"}
                 )
                 assert fields.get("type") == ("submit" if submit else "button")
             assert not any(k.startswith("on") or k == "style" for k in fields)
@@ -240,6 +282,7 @@ def test_studio_shell(panel):
                 assert fields["closedby"] == "any" and "aria-modal" not in fields
 
     Elements().feed(panel.get("/").text)
+    assert fields_by_id["discoverMcp"]["type"] == "button"
     assert {"shutdown", "probePlanner", "plannerProbeStatus", "plannerModels", "compatPlanner",
             "flowBar", "exportPack", "packZip", "bulkDrop", "importMany", "importMatte", "importPlacement"} <= set(ids)
     assert {"nineFlow", "nineSlots", "nineFiles", "importNineSheet", "importNineMany", "nineStatus", "nine"} <= set(ids)

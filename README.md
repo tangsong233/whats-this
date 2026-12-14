@@ -148,7 +148,9 @@ run_refine_pipeline(merged, "outputs/merged")
 
 单独启动外部便携版 PSD2Live v3.13.2，启用 Streamable HTTP MCP 服务。仓库不包含 PSD2Live，也不会下载或启动它。服务与 CLI 需要能访问相同的绝对路径。**先保存当前工程**，导入会发送 `discard_unsaved=true`，检查点只能恢复导入并生成 Rig 之后的状态。
 
-在当前 PowerShell 会话中设置服务提供的 `PSD2LIVE_MCP_TOKEN`。下例隐藏输入，令牌只用于 Bearer 认证。默认端点为 `http://127.0.0.1:23871/mcp`，可用 `PSD2LIVE_MCP_ENDPOINT` 覆盖，单独执行 `rig` 时也可以传 `--endpoint`。仅连接可信服务。
+Windows 上先打开 PSD2Live 并开启 MCP。未设置 `PSD2LIVE_MCP_TOKEN` 时，Studio 启动会自动读取本机令牌，CLI 的 `rig`、`run --rig` 和 `qa` 在线修复也可免手动配置。端口优先从 `~/.psd2live/mcp-runtime.json` 获取，缺失时读取当前用户的 Java 首选项。自动读取的令牌只用于本机回环 HTTP 地址，仅保存在内存中。要刷新令牌，在「工作室设置」点击「自动读取本机令牌」，Studio 会立即测试连接，并保存发现的本机地址。
+
+也可在当前 PowerShell 会话中设置服务提供的 `PSD2LIVE_MCP_TOKEN`。下例隐藏输入，令牌只用于 Bearer 认证。默认端点为 `http://127.0.0.1:23871/mcp`，可用 `PSD2LIVE_MCP_ENDPOINT` 覆盖，单独执行 `rig` 时也可以传 `--endpoint`。仅连接可信服务。
 
 ```powershell
 $env:PYTHONPATH = "src"

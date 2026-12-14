@@ -233,6 +233,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(state.configure(self.obj()))
         if route == ("POST", "/api/probe/planner"):
             return self.respond(state.probe_planner(self.obj(optional=True)))
+        if route == ("POST", "/api/discover/psd2live"):
+            return self.respond(state.discover_psd2live())
         if route == ("POST", "/api/probe/psd2live"):
             return self.respond(state.probe_psd2live())
         if route == ("GET", "/api/events"):

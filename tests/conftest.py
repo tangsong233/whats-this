@@ -5,6 +5,12 @@ from wt_live2d.postprocess.psd_builder import staging_directory
 import numpy as np
 from PIL import Image
 import pytest
+from wt_live2d.rigging import psd2live_mcp
+
+
+@pytest.fixture(autouse=True)
+def isolate_psd2live(monkeypatch):
+    monkeypatch.setattr(psd2live_mcp, "discover_local_psd2live_mcp", lambda *a, **kw: (None, None))
 
 
 @pytest.fixture

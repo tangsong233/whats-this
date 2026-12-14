@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from .orchestrator.pipeline import (
     read_manifest, run_end_to_end_pipeline, run_refine_pipeline, run_qa_stage, run_rig_stage, run_split_stage,
 )
+from .rigging import psd2live_mcp
 from .schema.rig import RigConfig
 from .schema.qa import QAConfig
 
@@ -78,7 +79,8 @@ def _generation(args):
     else:
         if args.qa and not args.rig:
             raise ValueError("--qa requires --rig")
-        if args.rig and not args.no_psd and not os.getenv("PSD2LIVE_MCP_TOKEN", "").strip():
+        if (args.rig and not args.no_psd and not os.getenv("PSD2LIVE_MCP_TOKEN", "").strip()
+                and not psd2live_mcp.discover_local_psd2live_mcp()[1]):
             raise ValueError("PSD2LIVE_MCP_TOKEN is required")
         report = run_end_to_end_pipeline(
             args.image, root, mode=args.mode, intent=args.intent, apose=args.apose,

@@ -171,9 +171,16 @@ $('probePlanner').addEventListener('click', async () => {
   }
 });
 
-function settings(c, updateMcp = true) {
+function settings(c, updateMcp = true, mcpOnly = false) {
   savedConfig = c;
   configured = c.psd2live_token_set;
+  if (mcpOnly) {
+    config.psd2live_endpoint.value = c.psd2live_endpoint;
+    config.clear_psd2live_token.checked = false;
+    $('token').value = '';
+    $('token').placeholder = c.psd2live_token_prefix || '已配置';
+    return;
+  }
   const compat = c.planner_backend === 'openai_compat';
   const gateway = c.planner_base_url === 'http://127.0.0.1:3425/v1' ? 'Magpie' : '兼容网关';
   const image = c.gemini_api_key_set;
@@ -192,15 +199,44 @@ function settings(c, updateMcp = true) {
   if (updateMcp) signal('mcp', c.psd2live_token_set ? 'PSD2Live 待检测' : 'PSD2Live 未配置', null);
 }
 
+function showMcp(r) {
+  signal('mcp', r.ok ? 'PSD2Live 在线 · ' + r.mode : 'PSD2Live 未连接', r.ok);
+  $('mcp').title = r.error || [r.project_id, r.state].filter(Boolean).join(' / ');
+}
+
+let discoveryVersion = 0;
+$('discoverMcp').addEventListener('click', async () => {
+  $('discoverMcp').disabled = true;
+  $('preferences').querySelector('.warning')?.remove();
+  const status = $('discoverStatus');
+  status.textContent = '正在读取并检测连接…';
+  try {
+    const r = await api('/api/discover/psd2live', 'POST');
+    if (!r.found) throw Error(r.error);
+    discoveryVersion++;
+    settings(r.config, false, true);
+    showMcp(r.probe);
+    if (!r.probe.ok) throw Error(r.probe.error || '已读取本机令牌，连接 PSD2Live 失败');
+    status.textContent = '已读取本机令牌并连接 PSD2Live · ' + r.probe.mode;
+    if (!$('preferences').open) notice(status.textContent);
+  } catch (error) {
+    status.textContent = '';
+    handle(error);
+  } finally { $('discoverMcp').disabled = false; }
+});
+$('preferences').addEventListener('close', () => { $('discoverStatus').textContent = ''; });
+
 async function probe(manual = false) {
-  if (probing) return;
+  if (probing || $('discoverMcp').disabled) return;
+  const version = discoveryVersion;
   probing = $('probe').disabled = true;
   try {
     const r = await api('/api/probe/psd2live', 'POST');
-    signal('mcp', r.ok ? 'PSD2Live 在线 · ' + r.mode : 'PSD2Live 未连接', r.ok);
-    $('mcp').title = r.error || [r.project_id, r.state].filter(Boolean).join(' / ');
+    if (version !== discoveryVersion) return;
+    showMcp(r);
     if (manual) notice(r.error || '已连接 ' + $('mcp').title, !r.ok);
   } catch (error) {
+    if (version !== discoveryVersion) return;
     signal('mcp', 'PSD2Live 检测失败', false);
     handle(error);
   } finally { probing = $('probe').disabled = false; }

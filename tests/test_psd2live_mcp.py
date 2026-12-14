@@ -4,16 +4,118 @@ from io import BytesIO
 import json
 from pathlib import Path
 from threading import Thread
+from unittest.mock import Mock
 from uuid import uuid4, UUID
 
 from PIL import Image
 import pytest
 
+from wt_live2d import cli
+from wt_live2d.rigging import psd2live_mcp
 from wt_live2d.rigging.psd2live_mcp import (
+    decode_java_prefs, discover_local_psd2live_mcp,
     PSD2LiveConfigError, PSD2LiveError, PSD2LiveGeometryError,
     PSD2LiveMCPClient, PSD2LiveOperationError,
 )
 from wt_live2d.schema.rig import EditStep
+
+
+def test_java_prefs():
+    assert decode_java_prefs("") == ""
+    assert decode_java_prefs("Ab/c/D//9/u4e2D") == "AbCD/9中"
+
+
+def test_discovery(workspace):
+    path = workspace / "mcp-runtime.json"
+    prefs = {"agent_mcp_bearer_token": "  abc/d//e  ", "agent_mcp_port": "1024"}
+
+    def discover():
+        return discover_local_psd2live_mcp(runtime_path=path, reg_reader=prefs.get)
+
+    assert discover() == ("http://127.0.0.1:1024/mcp", "abcD/e")
+    for host in ("localhost", "127.0.0.1", "[::1]"):
+        url = f"http://{host}:12345/mcp"
+        path.write_text(json.dumps({"endpoint": url}), encoding="utf-8")
+        assert discover() == (url, "abcD/e")
+    path.write_bytes(b"{")
+    prefs["agent_mcp_port"] = "65535"
+    assert discover()[0] == "http://127.0.0.1:65535/mcp"
+    prefs["agent_mcp_bearer_token"] = " "
+    for port in ("1023", "65536", "12ab", None):
+        prefs["agent_mcp_port"] = port
+        assert discover() == (None, None)
+    path.write_bytes(b"[]")
+    assert discover_local_psd2live_mcp(runtime_path=path, reg_reader={}.get) == (None, None)
+
+
+@pytest.mark.parametrize("method", ["is_symlink", "is_junction"])
+@pytest.mark.parametrize("parent", [False, True])
+def test_discovery_rejects_links(workspace, monkeypatch, method, parent):
+    path = workspace / "runtime.json"
+    path.write_bytes(b'{"endpoint":"http://localhost:4321/mcp"}')
+    linked = path.parent if parent else path
+    monkeypatch.setattr(Path, method, lambda p: p == linked)
+    assert discover_local_psd2live_mcp(runtime_path=path, reg_reader={}.get) == (None, None)
+
+
+@pytest.mark.parametrize("url", [
+    "http://example.org:1234/mcp", "http://user@localhost:1234", "https://localhost:1234",
+    "http://localhost:0", "http://localhost:65536", "http://localhost",
+    "http://[::1]suffix:1234", "http://[::1", "http://example.org\\@localhost:1234",
+])
+def test_untrusted_endpoint(workspace, monkeypatch, url):
+    path = workspace / "runtime.json"
+    path.write_text(json.dumps({"endpoint": url}), encoding="utf-8")
+    assert discover_local_psd2live_mcp(runtime_path=path, reg_reader={}.get) == (None, None)
+    monkeypatch.delenv("PSD2LIVE_MCP_TOKEN", raising=False)
+    monkeypatch.setattr(psd2live_mcp, "discover_local_psd2live_mcp", lambda: (None, "local-secret"))
+    with pytest.raises(PSD2LiveConfigError):
+        PSD2LiveMCPClient(endpoint=url)
+
+
+def test_client_checks_final_endpoint(monkeypatch):
+    monkeypatch.delenv("PSD2LIVE_MCP_ENDPOINT", raising=False)
+    monkeypatch.delenv("PSD2LIVE_MCP_TOKEN", raising=False)
+    monkeypatch.setattr(psd2live_mcp, "discover_local_psd2live_mcp",
+                        lambda: ("http://example.org:1234/mcp", uuid4().hex))
+    with pytest.raises(PSD2LiveConfigError):
+        PSD2LiveMCPClient()
+
+
+def test_run_rig_discovery(workspace, monkeypatch, capsys):
+    pipeline = Mock(return_value=Mock(mae_before=0.2, mae_after=0.1))
+    monkeypatch.setattr(cli, "run_end_to_end_pipeline", pipeline)
+    monkeypatch.setenv("PSD2LIVE_MCP_TOKEN", "  ")
+    args = ["run", "--image", "unused", "--out", str(workspace), "--rig"]
+    assert cli.main(args) == 1
+    assert "PSD2LIVE_MCP_TOKEN is required" in capsys.readouterr().err
+    pipeline.assert_not_called()
+    monkeypatch.setattr(psd2live_mcp, "discover_local_psd2live_mcp", lambda: (None, uuid4().hex))
+    assert cli.main(args) == 0
+    pipeline.assert_called_once()
+    assert pipeline.call_args.kwargs["rig"] is True
+
+
+def test_client_discovery(service, monkeypatch):
+    monkeypatch.delenv("PSD2LIVE_MCP_ENDPOINT")
+    monkeypatch.setenv("PSD2LIVE_MCP_TOKEN", " ")
+    calls = []
+
+    def discover():
+        calls.append(True)
+        return service.url, service.token
+
+    monkeypatch.setattr(psd2live_mcp, "discover_local_psd2live_mcp", discover)
+    with PSD2LiveMCPClient() as client:
+        assert client.endpoint == service.url
+        assert client.initialize() == service.mode
+    monkeypatch.setenv("PSD2LIVE_MCP_TOKEN", service.token)
+    monkeypatch.setenv("PSD2LIVE_MCP_ENDPOINT", service.url)
+    with pytest.raises(PSD2LiveConfigError):
+        PSD2LiveMCPClient(token="")
+    with PSD2LiveMCPClient() as client:
+        assert client.initialize() == service.mode
+    assert len(calls) == 1
 
 
 class Service:

@@ -194,6 +194,8 @@
     <label>图像模型<input name="gemini_image_model" required></label>
     <label>PSD2Live 本机 MCP 地址<input name="psd2live_endpoint" type="url" required></label>
     <label for="token">MCP 令牌</label><div class="secret"><input type="password" id="token" name="psd2live_token" autocomplete="new-password"><button type="button" aria-pressed="false">显示</button></div>
+    <button id="discoverMcp" type="button">自动读取本机令牌</button>
+    <output id="discoverStatus" aria-live="polite"></output>
     <label><input type="checkbox" name="clear_psd2live_token">清除 MCP 令牌</label>
     <div class="row">
       <button type="submit" class="grow">保存设置</button>

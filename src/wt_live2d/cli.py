@@ -68,6 +68,11 @@ def _generation(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="wt-live2d", description="Live2D split and refinement")
     commands = parser.add_subparsers(required=True, dest="command")
+    panel = commands.add_parser("panel", help="serve the local Live2D studio")
+    panel.add_argument("--host", default="127.0.0.1")
+    panel.add_argument("--port", type=int, default=8780)
+    panel.add_argument("--projects-dir", default="work/panel_projects")
+    panel.add_argument("--open", action="store_true", help="open the studio in your browser")
     validate = commands.add_parser("validate-manifest", help="validate manifest schema and layer IDs")
     refine = commands.add_parser("refine", help="align, restore, clean and export layers")
     for command in (validate, refine):
@@ -131,6 +136,20 @@ def main(argv=None):
     if args.command in ("run", "rig"):
         args.qa = args.qa or args.qa_visual_review
     try:
+        if args.command == "panel":
+            from .panel.server import create_panel_server
+
+            with create_panel_server(args.host, args.port, projects_root=args.projects_dir) as server:
+                url = f"http://{args.host}:{server.server_port}/"
+                print(url, flush=True)
+                if args.open:
+                    import webbrowser
+                    webbrowser.open(url)
+                try:
+                    server.serve_forever()
+                except KeyboardInterrupt:
+                    return 0
+            return 0
         if args.command == "qa":
             config = _qa_config(
                 args.visual_review, max_repair_rounds=args.max_repair_rounds,

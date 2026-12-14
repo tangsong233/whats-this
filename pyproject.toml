@@ -10,6 +10,7 @@ dependencies = ["pillow", "numpy", "opencv-python", "pydantic>=2,<3", "google-ge
 
 [tool.setuptools.package-data]
 "wt_live2d.splitters" = ["prompts/*.json"]
+"wt_live2d.panel" = ["static/*"]
 
 [project.optional-dependencies]
 test = ["pytest", "psd-tools"]

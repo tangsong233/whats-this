@@ -1,0 +1,647 @@
+const $ = id => document.getElementById(id);
+const all = selector => [...document.querySelectorAll(selector)];
+const controls = $('controls').elements;
+const config = $('config').elements;
+const jobs = new Map();
+const selected = new Set();
+let current = '', state = {}, files = new Map(), active = null, uploading = false;
+let generation = 0, dirty = false, focusedJob = null, probing = false, configured = false;
+const path = suffix => '/api/projects/' + current + '/' + suffix;
+
+function node(tag, text, className) {
+  const item = document.createElement(tag);
+  if (tag === 'button') item.type = 'button';
+  if (text != null) item.textContent = text;
+  if (className) item.className = className;
+  return item;
+}
+
+function notice(text, error = false) {
+  $('message').textContent = text;
+  $('message').title = text;
+  $('message').classList.toggle('error', error);
+}
+
+function handle(error) {
+  const dialog = document.querySelector('dialog[open]');
+  if (dialog) {
+    const warning = dialog.querySelector('.warning') || node('p', '', 'warning');
+    warning.setAttribute('role', 'alert');
+    warning.textContent = error.message;
+    dialog.append(warning);
+  } else notice(error.message, true);
+}
+
+async function api(url, method = 'GET', data) {
+  const headers = {};
+  let body;
+  if (method !== 'GET') {
+    headers['X-WT-Panel'] = '1';
+    if (data instanceof File) {
+      body = data;
+      if (!data.type) headers['Content-Type'] = /\.png$/i.test(data.name) ? 'image/png' : 'application/octet-stream';
+    } else {
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify(data ?? {});
+    }
+  }
+  const response = await fetch(url, {method, headers, body});
+  const result = await response.json();
+  if (!response.ok) throw Error(result.error || response.statusText);
+  return result;
+}
+
+function table(id, headers, rows, empty = '暂无记录') {
+  const host = $(id);
+  host.className = 'table';
+  if (!rows.length) return host.replaceChildren(node('p', empty));
+  const t = node('table'), head = t.createTHead().insertRow(), body = t.createTBody();
+  for (const title of headers) head.append(node('th', title));
+  for (const row of rows) {
+    const tr = body.insertRow();
+    for (const value of row) tr.insertCell().append(value instanceof Node ? value : String(value ?? '—'));
+  }
+  host.replaceChildren(t);
+}
+
+function link(file, label, download = true) {
+  const a = node('a', label);
+  a.href = file.url + (download ? '&download=1' : '');
+  if (download) a.download = '';
+  else { a.target = '_blank'; a.rel = 'noopener'; }
+  return a;
+}
+
+function signal(id, label, ok) {
+  $(id).textContent = label;
+  $(id).dataset.ok = String(ok);
+}
+
+const tabs = all('[role=tab]');
+function activate(index, focus = false) {
+  tabs.forEach((tab, i) => {
+    const pane = $(tab.getAttribute('aria-controls'));
+    tab.setAttribute('aria-selected', String(i === index));
+    tab.tabIndex = i === index ? 0 : -1;
+    if (i === index) pane.removeAttribute('hidden');
+    else pane.setAttribute('hidden', 'until-found');
+  });
+  if (focus) tabs[index].focus();
+}
+tabs.forEach((tab, i) => {
+  const pane = $(tab.getAttribute('aria-controls'));
+  tab.id = 'tab-' + i;
+  pane.setAttribute('aria-labelledby', tab.id);
+  pane.addEventListener('beforematch', () => activate(i));
+  tab.addEventListener('click', () => activate(i));
+  tab.addEventListener('keydown', e => {
+    const next = {ArrowRight:i+1, ArrowLeft:i-1, Home:0, End:tabs.length-1}[e.key];
+    if (next != null) {
+      e.preventDefault();
+      activate((next + tabs.length) % tabs.length, true);
+    }
+  });
+});
+activate(0);
+
+for (const dialog of all('dialog')) {
+  if (!('closedBy' in dialog)) dialog.addEventListener('click', e => {
+    const box = dialog.getBoundingClientRect();
+    if (e.target === dialog && (e.clientX < box.left || e.clientX > box.right ||
+        e.clientY < box.top || e.clientY > box.bottom)) dialog.close();
+  });
+  dialog.addEventListener('close', () => dialog.querySelector('.warning')?.remove());
+}
+for (const button of all('[data-close]')) button.addEventListener('click', () => button.closest('dialog').close());
+for (const button of all('.secret button')) button.addEventListener('click', () => {
+  const input = button.previousElementSibling;
+  const show = input.type === 'password';
+  input.type = show ? 'text' : 'password';
+  button.setAttribute('aria-pressed', String(show));
+  button.textContent = show ? '隐藏' : '显示';
+});
+$('preferences').addEventListener('close', () => {
+  for (const button of all('.secret button')) {
+    button.previousElementSibling.value = '';
+    if (button.getAttribute('aria-pressed') === 'true') button.click();
+  }
+});
+$('theme').value = localStorage.getItem('studio-theme') || 'auto';
+document.documentElement.dataset.theme = $('theme').value;
+$('theme').addEventListener('change', () => {
+  document.documentElement.dataset.theme = $('theme').value;
+  localStorage.setItem('studio-theme', $('theme').value);
+});
+
+function settings(c) {
+  configured = c.psd2live_token_set;
+  signal('gemini', c.gemini_api_key_set ? 'Gemini 已配置' : 'Gemini 未配置', c.gemini_api_key_set);
+  for (const k of ['gemini_planner_model', 'gemini_image_model', 'psd2live_endpoint']) config[k].value = c[k];
+  for (const k of ['gemini_api_key', 'psd2live_token']) {
+    config[k].placeholder = c[k + '_prefix'] || (c[k + '_set'] ? '已配置' : '未设置');
+  }
+  config.clear_gemini_key.checked = config.clear_psd2live_token.checked = false;
+  signal('mcp', c.psd2live_token_set ? 'PSD2Live 待检测' : 'PSD2Live 未配置', null);
+}
+
+async function probe(manual = false) {
+  if (probing) return;
+  probing = $('probe').disabled = true;
+  try {
+    const r = await api('/api/probe/psd2live', 'POST');
+    signal('mcp', r.ok ? 'PSD2Live 在线 · ' + r.mode : 'PSD2Live 未连接', r.ok);
+    $('mcp').title = r.error || [r.project_id, r.state].filter(Boolean).join(' / ');
+    if (manual) notice(r.error || '已连接 ' + $('mcp').title, !r.ok);
+  } catch (error) {
+    signal('mcp', 'PSD2Live 检测失败', false);
+    handle(error);
+  } finally { probing = $('probe').disabled = false; }
+}
+$('probe').addEventListener('click', () => probe(true));
+setInterval(() => {
+  if (configured && !document.hidden && !active) probe();
+}, 30000);
+$('settings').addEventListener('click', () => $('preferences').showModal());
+$('config').addEventListener('submit', e => {
+  e.preventDefault();
+  const data = Object.fromEntries(new FormData(e.target));
+  for (const name of ['clear_gemini_key', 'clear_psd2live_token']) data[name] = config[name].checked;
+  api('/api/config', 'POST', data).then(c => {
+    settings(c);
+    $('preferences').close();
+    notice('会话设置已更新');
+    if (c.psd2live_token_set) probe();
+  }).catch(handle);
+});
+
+function checks(id, values) {
+  for (const [value, title] of Object.entries(values)) {
+    const label = node('label'), check = node('input');
+    check.type = 'checkbox';
+    check.value = value;
+    check.checked = ['moc3','cmo3'].includes(value);
+    label.append(check, title);
+    $(id).append(label);
+  }
+}
+checks('presets', {front_hair:'前发', back_hair:'后发', clothing:'服装', auto_weights:'自动权重',
+  classic_front_hair:'经典前发', classic_back_hair:'经典后发'});
+checks('targets', {cmo3:'CMO3', moc3:'MOC3', p2lrt:'P2LRT', psd:'PSD'});
+
+function options() {
+  const action = $('action').value;
+  const rig = action === 'rig' || (action === 'run' && controls.rig.checked);
+  const qa = action === 'qa' || (rig && controls.qa.checked);
+  for (const el of all('[data-for]')) el.hidden = !el.dataset.for.split(' ').includes(action);
+  for (const el of all('#controls input, #controls select, #controls textarea')) {
+    el.disabled = !!el.closest('[data-for][hidden]');
+  }
+  $('rigOptions').hidden = !rig;
+  $('review').hidden = !qa;
+  controls.native_alpha.disabled = action === 'split' && controls.backend.value === 'seethrough';
+  const values = id => all('#' + id + ' input:checked').map(item => item.value);
+  const data = {};
+  for (const field of Array.from($('controls').elements)) {
+    if (!field.name || field.closest('[hidden]') || field.disabled) continue;
+    if (field.type === 'checkbox') data[field.name] = field.checked;
+    else if (field.type === 'number') data[field.name] = field.value ? field.valueAsNumber : null;
+    else data[field.name] = field.value;
+  }
+  if (rig) {
+    data.simulation_presets = values('presets');
+    data[action === 'run' ? 'rig_targets' : 'export_targets'] = values('targets');
+  }
+  return data;
+}
+$('controls').addEventListener('change', options);
+options();
+
+function availability() {
+  const locked = !current || !!active || uploading;
+  for (const id of ['run','drop','choosePsd']) $(id).disabled = locked;
+  $('create').disabled = uploading;
+  $('save').disabled = locked || !state.plan;
+  $('redraw').disabled = locked || !selected.size || state.split_report?.backend === 'seethrough';
+  $('redraw').textContent = '重绘所选图层' + (selected.size ? ' (' + selected.size + ')' : '');
+  $('projects').disabled = uploading || !$('projects').value;
+}
+
+async function launch(action, data) {
+  if (active || uploading || !current) return;
+  if (dirty) throw Error('请先保存裁切框');
+  if (action === 'run' && data.rig && !data.build_psd) throw Error('建模需要勾选写出分层 PSD');
+  if (data.qa && !data.render_poses) throw Error('质检需要勾选渲染多姿态');
+  active = 'submitting';
+  focusedJob = null;
+  availability();
+  try {
+    const job = await api(path('jobs'), 'POST', {action, options:data});
+    if (!jobs.has(job.job_id)) record(job);
+    notice('任务已提交');
+  } finally {
+    if (active === 'submitting') active = null;
+    availability();
+  }
+}
+$('controls').addEventListener('submit', e => {
+  e.preventDefault();
+  launch($('action').value, options()).catch(handle);
+});
+$('redraw').addEventListener('click', () => launch('split', {
+  backend:'nb3', layer_ids:[...selected], native_alpha:controls.native_alpha.checked
+}).catch(handle));
+
+async function upload(file) {
+  if (!file || !current || uploading || active) return;
+  const psd = file.name.toLowerCase().endsWith('.psd');
+  if (file.size > (psd ? 256 : 32) * 1024 ** 2) throw Error('所选文件超过大小限制');
+  if ((psd ? state.psd?.input : state.source) &&
+      !confirm('将覆盖项目内的同名素材。已有其他产物会保留，需重新运行相关阶段。继续吗？')) return;
+  uploading = true;
+  availability();
+  try {
+    await api(path(psd ? 'psd' : 'source'), 'POST', file);
+    if (psd) {
+      $('action').value = 'rig';
+      controls.psd_source.value = 'input';
+      options();
+    }
+    await refresh();
+    notice(psd ? '已选择上传的 PSD 作为建模来源' : '原画已保存');
+  } finally { uploading = false; availability(); }
+}
+for (const id of ['source','psd']) $(id).addEventListener('change', e => {
+  upload(e.target.files[0]).catch(handle);
+  e.target.value = '';
+});
+$('drop').addEventListener('click', () => $('source').click());
+$('choosePsd').addEventListener('click', () => $('psd').click());
+$('drop').addEventListener('dragover', e => { e.preventDefault(); $('drop').classList.add('over'); });
+$('drop').addEventListener('dragleave', () => $('drop').classList.remove('over'));
+$('drop').addEventListener('drop', e => {
+  e.preventDefault();
+  $('drop').classList.remove('over');
+  upload(e.dataTransfer.files[0]).catch(handle);
+});
+$('start').addEventListener('click', () => current ? $('source').click() : $('create').click());
+$('create').addEventListener('click', () => $('newProject').showModal());
+$('newForm').addEventListener('submit', e => {
+  e.preventDefault();
+  api('/api/projects', 'POST', {project_id:e.target.elements.project_id.value.trim()}).then(r => {
+    $('newProject').close();
+    e.target.reset();
+    return projects(r.project_id);
+  }).catch(handle);
+});
+$('projects').addEventListener('change', e => {
+  if (dirty && !confirm('切换项目会放弃未保存的裁切修改，继续吗？')) {
+    e.target.value = current;
+    return;
+  }
+  switchProject(e.target.value).catch(handle);
+});
+
+async function projects(preferred) {
+  const {projects} = await api('/api/projects');
+  $('projects').replaceChildren(...projects.map(({project_id:id}) => new Option(id,id)));
+  if (!projects.length) $('projects').append(new Option('暂无项目',''));
+  await switchProject(projects.some(p => p.project_id === preferred) ? preferred : $('projects').value);
+}
+
+async function switchProject(id) {
+  current = $('projects').value = id;
+  localStorage.setItem('studio-project', id);
+  selected.clear();
+  focusedJob = null;
+  controls.psd_source.value = 'auto';
+  dirty = false;
+  state = {};
+  files.clear();
+  render();
+  await refresh();
+}
+
+async function refresh() {
+  const seq = ++generation;
+  if (!current) return;
+  const result = await api(path('state'));
+  if (seq !== generation) return;
+  state = result;
+  files = new Map(state.artifacts.map(file => [file.path, file]));
+  render();
+}
+
+const regions = {face_zoom:'脸部特写', head_crop:'头部', upper_crop:'上半身', lower_crop:'下半身'};
+const overlay = $('overlay');
+function attrs(el, values) {
+  for (const [key, value] of Object.entries(values)) el.setAttribute(key, value);
+}
+function svg(tag) { return document.createElementNS('http://www.w3.org/2000/svg', tag); }
+
+function cropValue(value) { return Number(value.toFixed(4)); }
+
+function drawing() {
+  const {source, plan} = state;
+  $('empty').hidden = !!source;
+  $('hint').textContent = current ? '上传立绘后，在左侧运行规划' : '新建项目后上传立绘';
+  $('start').textContent = current ? '选择立绘' : '新建项目';
+  $('dimensions').textContent = source ? source.width + ' × ' + source.height + ' px' : '';
+  $('thumb').hidden = !source;
+  $('sourceLabel').textContent = source ? '替换立绘' : '拖入或选择立绘';
+  $('choosePsd').textContent = state.psd?.input ? '替换 input.psd' : '上传已有 PSD · 256 MB';
+  overlay.toggleAttribute('hidden', !source);
+  overlay.replaceChildren($('original'));
+  $('boxes').replaceChildren();
+  if (source) {
+    $('thumb').src = source.url;
+    const {width:w, height:h} = source;
+    const pad = Math.max(w,h) * .08;
+    attrs(overlay, {viewBox:[-pad,-pad,w+2*pad,h+2*pad].join(' ')});
+    attrs($('original'), {width:w, height:h, href:source.url});
+  } else {
+    $('original').removeAttribute('href');
+    $('thumb').removeAttribute('src');
+  }
+  for (const [name,title] of Object.entries(regions)) {
+    const box = plan?.recommended_crops[name];
+    const panel = node('div', '', 'crop ' + name);
+    const visible = node('input'), label = node('label');
+    visible.type = 'checkbox';
+    visible.checked = !!box;
+    visible.disabled = !box;
+    label.append(visible, title + ' · ' + name);
+    panel.append(label);
+    $('boxes').append(panel);
+    const inputs = {};
+    for (const [key, caption] of Object.entries({x_norm:'中心 X',y_norm:'中心 Y',size_norm:'边长'})) {
+      const field = node('label', caption), input = node('input');
+      input.type = 'number';
+      input.step = 'any';
+      input.disabled = !box;
+      input.required = true;
+      if (key === 'size_norm') { input.min = '0.05'; input.max = '2.5'; }
+      if (box) input.value = cropValue(box[key]);
+      field.append(input);
+      panel.append(field);
+      inputs[key] = input;
+    }
+    if (!source || !box) continue;
+    const {width:w,height:h} = source, longest = Math.max(w,h);
+    const group = svg('g'), rect = svg('rect'), handle = svg('circle');
+    group.classList.add(name);
+    group.append(rect,handle);
+    overlay.append(group);
+    function paint() {
+      const size = box.size_norm * longest;
+      const x = w * box.x_norm - size/2, y = h * box.y_norm - size/2;
+      attrs(rect, {x,y,width:size,height:size});
+      attrs(handle, {cx:x+size,cy:y+size,r:longest*.014});
+    }
+    function focus() {
+      for (const g of overlay.querySelectorAll('g')) g.classList.toggle('active',g === group);
+      overlay.append(group);
+    }
+    visible.addEventListener('change', () => {
+      group.setAttribute('visibility', visible.checked ? 'visible' : 'hidden');
+      if (visible.checked) focus();
+    });
+    for (const [key, field] of Object.entries(inputs)) {
+      field.addEventListener('focus', focus);
+      field.addEventListener('input', () => {
+        if (field.validity.valid) {
+          const value = cropValue(field.valueAsNumber);
+          if (value === cropValue(box[key])) return;
+          box[key] = value;
+          dirty = true;
+          paint();
+        }
+      });
+      field.addEventListener('change', () => {
+        if (field.validity.valid) field.value = cropValue(box[key]);
+      });
+    }
+    const point = e => new DOMPoint(e.clientX,e.clientY).matrixTransform(overlay.getScreenCTM().inverse());
+    group.addEventListener('pointerdown', e => {
+      if (e.button !== 0 || !e.isPrimary) return;
+      const start = point(e), initial = {...box}, resize = e.target === handle;
+      focus();
+      group.setPointerCapture(e.pointerId);
+      group.onpointermove = move => {
+        const p = point(move), dx = p.x-start.x, dy = p.y-start.y;
+        const next = resize
+          ? {size_norm: Math.max(.05,Math.min(2.5,initial.size_norm + (dx+dy)/longest))}
+          : {x_norm: initial.x_norm + dx/w, y_norm: initial.y_norm + dy/h};
+        for (const [key, raw] of Object.entries(next)) {
+          const value = cropValue(raw);
+          if (value === cropValue(box[key])) continue;
+          inputs[key].value = box[key] = value;
+          dirty = true;
+        }
+        paint();
+      };
+      group.onlostpointercapture = () => { group.onpointermove = null; };
+    });
+    paint();
+  }
+}
+$('crops').addEventListener('submit', e => { e.preventDefault(); $('save').click(); });
+$('save').addEventListener('click', () => {
+  if (!$('crops').reportValidity()) return;
+  const project = current;
+  const plan = structuredClone(state.plan);
+  for (const box of Object.values(plan.recommended_crops)) {
+    for (const key of ['x_norm', 'y_norm', 'size_norm']) box[key] = cropValue(box[key]);
+  }
+  api(path('plan'), 'PUT', plan).then(() => {
+    if (current === project) { dirty = false; notice('已保存 plan.json'); }
+  }).catch(handle);
+});
+
+const matches = (part,id) => (part.id+' '+part.name).toLowerCase().includes($(id).value.trim().toLowerCase());
+function planList() {
+  const parts = state.plan?.layers_front_to_back || [];
+  $('planCount').textContent = '规划图层 · ' + parts.length;
+  table('planTable',['ID','名称','分组','裁切来源','角色'],parts.filter(p => matches(p,'planSearch'))
+    .map(p => [p.id,p.name,p.group,regions[p.crop_source] || '全身',p.role]),
+    parts.length ? '没有匹配图层' : '运行规划后显示图层清单');
+}
+$('planSearch').addEventListener('input', planList);
+
+function preview(url, title, checker = false, full = url) {
+  const button = node('button',null,'preview' + (checker ? ' checker' : ''));
+  if (!url) {
+    button.disabled = true;
+    button.textContent = '暂无图像';
+    return button;
+  }
+  const image = node('img');
+  image.loading = 'lazy';
+  image.alt = title;
+  image.src = url;
+  button.append(image);
+  button.addEventListener('click', () => {
+    $('caption').textContent = title;
+    $('large').src = full;
+    $('large').classList.remove('actual');
+    $('zoom').textContent = '原始尺寸';
+    $('viewer').showModal();
+  });
+  return button;
+}
+$('background').addEventListener('change', e => { $('lightbox').className = e.target.value; });
+$('zoom').addEventListener('click', () => {
+  $('zoom').textContent = $('large').classList.toggle('actual') ? '适应窗口' : '原始尺寸';
+});
+
+function layerList() {
+  const rows = (state.layers || []).filter(p => matches(p,'layerSearch') &&
+    (!$('filter').value || p.status === $('filter').value));
+  $('grid').replaceChildren(...rows.map(p => {
+    const card = node('figure'), label = node('label'), checkbox = node('input');
+    checkbox.type = 'checkbox';
+    checkbox.disabled = state.split_report?.backend === 'seethrough';
+    checkbox.checked = selected.has(p.id);
+    checkbox.addEventListener('change', () => {
+      if (checkbox.checked) selected.add(p.id);
+      else selected.delete(p.id);
+      availability();
+    });
+    label.append(checkbox,p.name);
+    const status = {ready:'已生成', pending:'待生成', failed:'失败'}[p.status];
+    card.append(preview(p.thumbnail_url,p.name,true,p.url),label,node('small',p.id + ' · ' + status));
+    if (p.error) card.append(node('p',p.error,'warning'));
+    return card;
+  }));
+  if (!rows.length) $('grid').append(node('p','没有可显示的图层'));
+}
+$('layerSearch').addEventListener('input', layerList);
+$('filter').addEventListener('change', layerList);
+
+const fixed = value => value == null ? '—' : value.toFixed(4);
+function reports() {
+  const post = state.postprocess_report, rig = state.rig_report, qa = state.qa_report;
+  for (const [id,name,title] of [
+    ['nine','nine_view/nine_view_sheet.png','九向参考'],
+    ['before','heatmap_before.png','精修前差异'],['after','heatmap_after.png','精修后差异'],
+    ['contact','qa_contact_sheet.png','质检姿态拼图']
+  ]) $(id).replaceChildren(preview(files.get(name)?.url,title));
+  $('mae').textContent = post ? 'MAE  '+fixed(post.mae_before)+' → '+fixed(post.mae_after) : '精修结果';
+  const model = files.get('model.psd');
+  $('download').replaceChildren();
+  if (model) {
+    const a = link(model,'下载 model.psd · '+(model.size/1048576).toFixed(1)+' MB');
+    a.className = 'link';
+    $('download').append(a);
+  }
+  table('offsets',['图层','ΔX','ΔY','回填像素','遮挡保护','去边像素','跳过原因'],
+    (post?.layers || []).map(p => [p.id,p.dx,p.dy,p.restored_pixels,p.occluded_protected_pixels,
+      post.edge_removed_pixels[p.id] ?? 0,p.skipped_reason]));
+  $('binding').textContent = rig ? [rig.project_id,rig.final_state,rig.nine_view_attached ? '已绑定九向图' : '无九向图',
+    rig.rolled_back ? '已回滚 · '+rig.rollback_reason : ''].filter(Boolean).join(' / ') : '暂无建模记录';
+  table('exports',['导出文件','字节'],[...files.values()].filter(f =>
+    f.path.startsWith('exports/') || f.path.endsWith('.psd2live')).map(f => [link(f,f.path),f.size.toLocaleString()]));
+  table('loss',['目标','损失摘要','警告','错误'],(rig?.exports || []).map(r =>
+    [r.target,JSON.stringify(r.loss_summary),r.warnings.join(' / ') || '—',r.errors.join(' / ') || '—']));
+  $('verdict').textContent = qa ? (qa.passed ? '通过 · ' : '未通过 · ') + qa.summary : '多姿态质检';
+  $('report').replaceChildren();
+  if (files.has('qa_report.html')) $('report').append(link(files.get('qa_report.html'),'打开质检报告 ↗',false));
+  const rounds = qa?.rounds || [];
+  table('metrics',['轮次','姿态','有效面积比','空洞比','边界裁切比','中性 MAE','判定'],
+    rounds.flatMap(r => r.pose_metrics.map(p => [r.round_index,p.pose_name,fixed(p.alpha_ratio),
+      fixed(p.interior_hole_ratio),fixed(p.border_clip_ratio),fixed(p.neutral_mae),p.passed ? '通过' : p.failures.join(' / ')])));
+  $('timeline').replaceChildren(...rounds.map(r => node('li',[
+    '第 '+r.round_index+' 轮', r.checkpoint_id, r.passed ? '通过' : '未通过',
+    r.visual_review?.summary, ...r.applied_edits.map(e => e.operation), ...r.export_errors, ...r.export_warnings,
+    r.rolled_back ? '已回滚 · '+r.rollback_reason : null
+  ].filter(Boolean).join(' / '))));
+}
+
+function render() {
+  const keys = new Set(state.layers?.map(p => p.id));
+  for (const id of selected) if (!keys.has(id)) selected.delete(id);
+  drawing();
+  planList();
+  layerList();
+  reports();
+  historyView();
+  availability();
+}
+
+const stages = {queued:'排队',plan:'规划',run:'完整流程',split:'拆件',rig:'建模',qa:'质检',refine:'精修',
+  running:'运行中',completed:'已完成',failed:'失败',gemini:'模型分析'};
+function historyView() {
+  const rows = [...jobs.values()].filter(j => j.project_id === current)
+    .sort((a,b) => b.started_at.localeCompare(a.started_at));
+  const job = jobs.get(focusedJob) || rows[0];
+  const running = jobs.get(active) || rows[0];
+  $('stage').textContent = running ? [running.project_id,stages[running.action],stages[running.stage],
+    running.progress+'%'].join(' · ') : '就绪';
+  $('bar').value = running?.progress || 0;
+  $('progress').value = job?.progress || 0;
+  $('terminal').textContent = job?.logs?.map(line =>
+    line.timestamp.slice(11,23)+'  '+line.message).join('\n') || '等待任务…';
+  $('terminal').scrollTop = $('terminal').scrollHeight;
+  table('history',['开始时间','操作','状态','结果'],rows.map(j => {
+    const button = node('button',stages[j.action]);
+    button.addEventListener('click', () => { focusedJob = j.job_id; historyView(); });
+    return [j.started_at.slice(0,19).replace('T',' '),button,stages[j.status],j.error || JSON.stringify(j.summary)];
+  }));
+}
+
+function mergeJob(job) {
+  const merged = {...jobs.get(job.job_id), ...job};
+  if (!Array.isArray(merged.logs)) merged.logs = [];
+  jobs.set(job.job_id, merged);
+}
+
+function record(job) {
+  mergeJob(job);
+  if (!job.finished_at) active = job.job_id;
+  else {
+    if (active === job.job_id || active === 'submitting') active = null;
+    if (job.project_id === current) {
+      notice(job.error || stages[job.action]+'完成', !!job.error);
+      if (!dirty) refresh().catch(handle);
+    }
+  }
+  availability();
+  historyView();
+}
+
+function events() {
+  const stream = new EventSource('/api/events');
+  stream.addEventListener('snapshot', e => {
+    signal('connection','实时连接',true);
+    jobs.clear();
+    active = null;
+    for (const job of JSON.parse(e.data).jobs) {
+      mergeJob(job);
+      if (!job.finished_at) active = job.job_id;
+    }
+    historyView();
+    availability();
+    if (!dirty) refresh().catch(handle);
+  });
+  stream.addEventListener('job_update', e => record(JSON.parse(e.data)));
+  stream.addEventListener('log', e => {
+    const line = JSON.parse(e.data);
+    const job = jobs.get(line.job_id);
+    if (!job) return;
+    job.logs.push(line);
+    historyView();
+  });
+  stream.addEventListener('error', () => signal('connection','正在重连',false));
+}
+
+async function init() {
+  availability();
+  const health = await api('/api/health');
+  settings(health.config);
+  $('env').textContent = 'Python '+health.python+' · Node '+(health.node ? '可用' : '缺失')+
+    ' · ag-psd '+(health.ag_psd ? '可用' : '缺失');
+  if (health.active_job) record(health.active_job);
+  await projects(localStorage.getItem('studio-project'));
+  events();
+  if (health.config.psd2live_token_set) probe();
+}
+init().catch(handle);

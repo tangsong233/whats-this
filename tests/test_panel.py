@@ -1,0 +1,352 @@
+import base64
+from html.parser import HTMLParser
+from contextlib import contextmanager
+from io import BytesIO
+from http.client import HTTPConnection
+import json
+import re
+from pathlib import Path
+from threading import Event, Thread
+import time
+from uuid import uuid4
+
+import httpx
+from PIL import Image
+from psd_tools import PSDImage
+import pytest
+
+from test_psd2live_mcp import service
+from test_qa import pose
+from test_split_pipeline import OfflineClient
+from wt_live2d.cli import main
+from wt_live2d.panel.jobs import PanelState
+from wt_live2d.panel.server import create_panel_server
+
+
+@contextmanager
+def studio(workspace, adapter):
+    state = PanelState(workspace / "projects", gemini_factory=lambda cfg: adapter)
+    with create_panel_server(port=0, state=state) as server:
+        thread = Thread(target=server.serve_forever, args=(0.02,))
+        thread.start()
+        try:
+            with httpx.Client(base_url=f"http://127.0.0.1:{server.server_port}", trust_env=False,
+                              headers={"X-WT-Panel": "1"}, timeout=10) as api:
+                yield api
+        finally:
+            server.shutdown()
+            thread.join(2)
+            assert not thread.is_alive()
+
+
+@pytest.fixture
+def panel(workspace):
+    with studio(workspace, OfflineClient()) as api:
+        yield api
+
+
+PROJECT = "/api/projects/studio"
+
+
+def create(api):
+    assert api.post("/api/projects", json={"project_id": "studio"}).status_code == 201
+
+
+def upload(api, path):
+    response = api.post(PROJECT + "/source", content=path.read_bytes(), headers={"Content-Type": "image/png"})
+    assert response.status_code == 200
+    with Image.open(path) as image:
+        assert (response.json()["width"], response.json()["height"]) == image.size
+
+
+def run(api, action, expected="completed", **options):
+    response = api.post(PROJECT + "/jobs", json=dict(action=action, options=options))
+    assert response.status_code == 202, response.text
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        job = api.get("/api/jobs/" + response.json()["job_id"]).raise_for_status().json()
+        if job["finished_at"]:
+            assert job["status"] == expected, job["error"]
+            assert job["finished_at"].endswith("+08:00") and job["logs"]
+            if expected == "completed":
+                assert job["progress"] == 100
+            return job
+        time.sleep(.04)
+    pytest.fail("job timed out")
+
+
+def test_studio_shell(panel):
+    with pytest.raises(SystemExit) as result:
+        main(["panel", "--help"])
+    assert result.value.code == 0
+    for path, marker in [("/", "wt-live2d Studio"), ("/static/app.js", "EventSource"),
+                         ("/static/styles.css", "light-dark(")]:
+        r = panel.get(path)
+        assert r.status_code == 200 and marker in r.text
+        assert "innerHTML" not in r.text and "onclick=" not in r.text
+        assert r.headers["X-Content-Type-Options"] == "nosniff"
+        assert r.headers["Referrer-Policy"] == "no-referrer"
+        assert "script-src 'self'" in r.headers["Content-Security-Policy"]
+        assert "'unsafe-inline'" not in r.headers["Content-Security-Policy"]
+    assert panel.get("/static/server.py").status_code == 404
+    ids, tabs = [], []
+
+    class Elements(HTMLParser):
+        form = None
+
+        def handle_endtag(self, tag):
+            if tag == "form":
+                self.form = None
+
+        def handle_starttag(self, tag, attrs):
+            fields = dict(attrs)
+            if tag == "form":
+                self.form = fields["id"]
+            if "id" in fields:
+                ids.append(fields["id"])
+            if fields.get("role") == "tab":
+                assert fields.get("aria-selected") == ("false" if tabs else "true")
+                tabs.append(fields["aria-controls"])
+            if tag == "button":
+                submit = fields.get("id") == "run" or (
+                    self.form in {"newForm", "config"} and "data-close" not in fields and "aria-pressed" not in fields
+                )
+                assert fields.get("type") == ("submit" if submit else "button")
+            assert not any(k.startswith("on") or k == "style" for k in fields)
+            if tag == "script":
+                assert fields["src"] == "/static/app.js" and fields["type"] == "module"
+            if tag == "dialog":
+                assert fields["closedby"] == "any" and "aria-modal" not in fields
+
+    Elements().feed(panel.get("/").text)
+    assert len(set(ids)) == len(ids)
+    assert len(tabs) == 5 and set(tabs) <= set(ids)
+    css = panel.get("/static/styles.css").text
+    underline = re.search(r"\[role=tab\]\[aria-selected=true\]::after\s*\{([^}]*)\}", css)
+    assert underline and "border-block-end: 3px solid currentColor" in underline[1]
+    assert "background" not in underline[1]
+    references = re.findall(r"\$\('([\w-]+)'\)", panel.get("/static/app.js").text)
+    assert references and set(references) <= set(ids)
+    for method in ("POST", "PUT", "DELETE"):
+        request = panel.build_request(method, "/api/config", json={})
+        del request.headers["X-WT-Panel"]
+        assert panel.send(request).status_code == 403
+        for origin in ("https://example.invalid", "http://localhost:8780.example.invalid", "null"):
+            assert panel.request(method, "/api/config", headers={"Origin": origin}, json={}).status_code == 403
+
+
+def test_config(panel, workspace):
+    secrets = dict(gemini_api_key=uuid4().hex, psd2live_token=uuid4().hex)
+    saved = panel.post("/api/config", json=secrets, headers={"Origin": "http://localhost:8780"})
+    assert saved.status_code == 200
+    blank = panel.post("/api/config", json={"gemini_api_key": "  ", "psd2live_token": ""})
+    for key, value in secrets.items():
+        assert blank.json()[key + "_prefix"] == value[:6] + "..."
+        for response in (saved, blank, panel.get("/api/config"), panel.get("/api/health")):
+            assert value not in response.text
+    assert not list((workspace / "projects").iterdir())
+    cleared = panel.post("/api/config", json=dict(clear_gemini_key=True, clear_psd2live_token=True)).json()
+    assert not cleared["gemini_api_key_set"] and not cleared["psd2live_token_set"]
+    assert not panel.post("/api/probe/psd2live").json()["ok"]
+    assert panel.post("/api/config", json={"gemini_api_key": "xyz"}).json()["gemini_api_key_prefix"] == ""
+
+
+def test_paths_and_upload(panel, workspace):
+    for name in ("", "..", "a..b", "/root", "a/b", "a\\b", ".dot", "x" * 65, "NUL"):
+        assert panel.post("/api/projects", json={"project_id": name}).status_code == 400
+    create(panel)
+    root = workspace / "projects/studio"
+    (root / ".private").write_bytes(b"private")
+    (root.parent / "outside").write_bytes(b"outside")
+    for path in ("%2e%2e/outside", "..%5coutside", "%2foutside", "C%3A%5Coutside", ".private", "a%3Ab"):
+        assert panel.get(PROJECT + "/files/" + path).status_code in (400, 403, 404)
+    assert panel.post(PROJECT + "/psd", content=b"invalid").status_code == 400
+    assert panel.post(PROJECT + "/source", content=b"bad", headers={"Content-Type": "image/png"}).status_code == 400
+    raw = pose(workspace).read_bytes()
+    binary = {"Content-Type": "application/octet-stream"}
+    assert panel.post(PROJECT + "/source", content=raw, headers=binary).status_code == 200
+    assert panel.post(PROJECT + "/source", content=raw[:24], headers=binary).status_code == 400
+    assert panel.post(PROJECT + "/source", json={"base64": base64.b64encode(raw).decode()}).status_code == 200
+    assert panel.put(PROJECT + "/plan", json={}).status_code == 400
+    assert run(panel, "refine", expected="failed")["error"]
+
+
+def test_full_http_pipeline(workspace, service):
+    fake = OfflineClient()
+    with studio(workspace, fake) as api:
+        create(api)
+        source = pose(workspace)
+        service.png = source.read_bytes()
+        upload(api, source)
+        run(api, "plan", mode="preset")
+        snapshot = lambda: api.get(PROJECT + "/state").raise_for_status().json()
+        plan = snapshot()["plan"]
+        assert len(plan["layers_front_to_back"]) == len(snapshot()["layers"]) == 59
+        plan["recommended_crops"]["head_crop"]["x_norm"] = .47
+        assert api.put(PROJECT + "/plan", json=plan).status_code == 200
+        assert snapshot()["plan"] == plan
+        run(api, "split", nine_view=True)
+        state = snapshot()
+        assert all(layer["status"] == "ready" for layer in state["layers"])
+        assert api.get(state["layers"][0]["thumbnail_url"]).content.startswith(b"\x89PNG")
+        assert api.get(PROJECT + "/files/nine_view/nine_view_sheet.png").status_code == 200
+        key = state["layers"][0]["id"]
+        count = len(fake.calls)
+        run(api, "split", layer_ids=[key])
+        assert len(fake.calls) == count + 1
+        assert snapshot()["split_report"]["generated_layers"] == [key]
+        run(api, "refine")
+        result = api.get(PROJECT + "/files/model.psd?download=1")
+        assert "attachment" in result.headers["Content-Disposition"]
+        assert result.content.startswith(b"8BPS")
+        root = workspace / "projects/studio"
+        assert result.content == (root / "model.psd").read_bytes()
+        with Image.open(source) as image:
+            assert PSDImage.open(root / "model.psd").size == image.size
+        for side in ("before", "after"):
+            assert api.get(PROJECT + f"/files/heatmap_{side}.png").content.startswith(b"\x89PNG")
+        assert api.post(PROJECT + "/psd", content=result.content).status_code == 200
+        config = dict(psd2live_endpoint=service.url, psd2live_token=service.token)
+        assert api.post("/api/config", json=config).status_code == 200
+        probe = api.post("/api/probe/psd2live").json()
+        assert probe["ok"] and probe["reachable"] and probe["mode"] == service.mode
+        assert service.token not in json.dumps(probe)
+        run(api, "rig", psd_source="input", export_targets=["moc3", "cmo3"], qa=True)
+        rig = snapshot()["rig_report"]
+        assert rig["nine_view_attached"] and Path(rig["psd_path"]).name == "input.psd"
+        assert all(Path(item["output_path"]).is_file() for item in rig["exports"])
+        run(api, "qa")
+        qa = snapshot()["qa_report"]
+        assert qa["passed"] and len(qa["rounds"][0]["pose_metrics"]) == 9
+        for name in ("qa_contact_sheet.png", "qa_report.html"):
+            assert api.get(PROJECT + "/files/" + name).status_code == 200
+        html = api.get(PROJECT + "/files/qa_report.html").text
+        assert "<style>" not in html and "/static/styles.css" in html
+        original = api.get(PROJECT + "/files/qa_report.html?download=1").content
+        assert original == (root / "qa_report.html").read_bytes()
+        run(api, "run", rig=True, qa=True)
+        assert Path(snapshot()["rig_report"]["psd_path"]).name == "model.psd"
+
+
+def test_exclusive_and_sse(workspace):
+    busy, release = Event(), Event()
+
+    class Slow(OfflineClient):
+        def generate_image(self, *args, **kwargs):
+            busy.set()
+            assert release.wait(8)
+            return super().generate_image(*args, **kwargs)
+
+    with studio(workspace, Slow()) as api:
+        create(api)
+        upload(api, pose(workspace))
+        run(api, "plan")
+        key = api.get(PROJECT + "/state").json()["layers"][0]["id"]
+        stream = HTTPConnection("127.0.0.1", api.base_url.port, timeout=3)
+        stream.request("GET", "/api/events")
+        response = stream.getresponse()
+        assert response.getheader("Content-Type") == "text/event-stream; charset=utf-8"
+        assert response.readline() == b"event: snapshot\n"
+        response.readline()
+        response.readline()
+        try:
+            job = api.post(PROJECT + "/jobs", json=dict(action="split", layer_ids=[key]))
+            assert job.status_code == 202 and busy.wait(4)
+            assert response.readline() == b"event: job_update\n"
+            assert json.loads(response.readline()[6:])["job_id"] == job.json()["job_id"]
+            assert api.post(PROJECT + "/jobs", json={"action": "plan"}).status_code == 409
+        finally:
+            release.set()
+        assert response.readline() == b"\n"
+        assert response.readline() == b"event: log\n"
+        deadline = time.monotonic() + 5
+        while api.get("/api/health").json()["active_job"]:
+            assert time.monotonic() < deadline
+            time.sleep(.02)
+    assert b"completed" in response.read()
+    stream.close()
+
+
+def test_failure_redaction(workspace):
+    key, token = uuid4().hex, uuid4().hex
+
+    class Broken:
+        def generate_image(self, *args, **kwargs):
+            raise RuntimeError(f"rejected {key} and {token}")
+
+    with studio(workspace, Broken()) as api:
+        create(api)
+        upload(api, pose(workspace))
+        api.post("/api/config", json=dict(gemini_api_key=key, psd2live_token=token)).raise_for_status()
+        run(api, "plan")
+        layer = api.get(PROJECT + "/state").json()["layers"][0]["id"]
+        failed = run(api, "split", expected="failed", layer_ids=[layer])
+        assert "rejected" in failed["error"]
+        for response in (api.get(PROJECT + "/state"), api.get("/api/jobs"),
+                         api.get(PROJECT + "/files/split_report.json")):
+            assert response.status_code == 200
+            assert key not in response.text and token not in response.text
+
+
+def test_4k_download(panel, workspace):
+    create(panel)
+    source = workspace / "wide.png"
+    Image.new("RGBA", (4096, 256), "blue").save(source)
+    upload(panel, source)
+    run(panel, "plan")
+    plan = panel.get(PROJECT + "/state").json()["plan"]
+    layer = next(p for p in plan["layers_front_to_back"] if p["crop_source"] == "full_body")
+    run(panel, "split", layer_ids=[layer["id"]])
+    run(panel, "refine", max_shift=0)
+    layers = panel.get(PROJECT + "/state").json()["layers"]
+    ready = next(p for p in layers if p["status"] == "ready")
+    with Image.open(BytesIO(panel.get(ready["thumbnail_url"]).content)) as thumb:
+        assert max(thumb.size) == 384
+    with Image.open(BytesIO(panel.get(ready["url"]).content)) as original:
+        assert original.size == (4096, 256)
+    result = panel.get(PROJECT + "/files/model.psd?download=1").raise_for_status()
+    assert PSDImage.open(BytesIO(result.content)).size == (4096, 256)
+
+
+def test_dynamic_planning(workspace):
+    class Planner(OfflineClient):
+        def plan_json(self, model, prompt, png, schema):
+            assert model == "offline-planner" and "independent bangs" in prompt
+            assert png.startswith(b"\x89PNG") and schema.__name__ == "SplitPlan"
+            return self.plan
+
+    client = Planner()
+    with studio(workspace, client) as api:
+        create(api)
+        upload(api, pose(workspace))
+        api.post("/api/config", json={"gemini_planner_model": "offline-planner"}).raise_for_status()
+        run(api, "plan")
+        client.plan = api.get(PROJECT + "/state").json()["plan"]
+        client.plan["layers_front_to_back"] = client.plan["layers_front_to_back"][:2]
+        run(api, "plan", mode="dynamic", intent="independent bangs")
+        assert api.get(PROJECT + "/state").json()["plan"] == client.plan
+
+
+def test_injected_probe_failure(workspace):
+    token = uuid4().hex
+    closed = Event()
+
+    class Probe:
+        def initialize(self):
+            return "core"
+
+        def overview(self):
+            raise RuntimeError("unavailable " + token)
+
+        def close(self):
+            closed.set()
+
+    def connect(cfg, *, timeout_seconds):
+        assert cfg.psd2live_token == token and timeout_seconds == 3
+        return Probe()
+
+    state = PanelState(workspace, mcp_client_factory=connect)
+    state.configure({"psd2live_token": token})
+    result = state.probe_psd2live()
+    assert result["reachable"] and not result["ok"] and closed.is_set()
+    assert "unavailable" in result["error"] and token not in json.dumps(result)

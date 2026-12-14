@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>wt-live2d Studio</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+<header>
+  <strong class="brand"><svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true"><path d="M2 8 14 2l12 6-12 6zM2 14l12 6 12-6M2 20l12 6 12-6" fill="none" stroke="currentColor" stroke-width="2.2"/></svg>wt-live2d Studio</strong>
+  <select aria-label="切换项目" id="projects"></select>
+  <button type="button" id="create">＋ 新建项目</button>
+  <span class="grow"></span>
+  <span class="signal" id="gemini">Gemini</span>
+  <span class="signal" id="mcp">PSD2Live 待检测</span>
+  <button type="button" id="probe">测试连接</button>
+  <button type="button" id="settings">设置</button>
+</header>
+<main>
+  <aside>
+    <form id="controls">
+      <div class="scroll">
+        <fieldset>
+          <legend>项目素材</legend>
+          <button type="button" class="drop" id="drop">
+            <img id="thumb" alt="" hidden>
+            <svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V3m-6 6 6-6 6 6M4 15v6h16v-6" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+            <span id="sourceLabel">拖入或选择立绘</span><small>PNG / WebP / JPG · 32 MB</small>
+          </button>
+          <input type="file" id="source" accept="image/png,image/webp,image/jpeg" hidden>
+          <input type="file" id="psd" accept=".psd" hidden>
+          <button type="button" id="choosePsd">上传已有 PSD · 256 MB</button>
+        </fieldset>
+        <fieldset>
+          <legend>执行目标</legend>
+          <select id="action" aria-label="执行目标">
+            <option value="run">完整四阶段</option><option value="plan" selected>规划</option>
+            <option value="split">拆件</option><option value="refine">精修</option>
+            <option value="rig">建模</option><option value="qa">质检</option>
+          </select>
+        </fieldset>
+        <fieldset data-for="run plan split">
+          <legend>拆件规划</legend>
+          <label>模式<select name="mode"><option value="preset">预设 · 59 层</option><option value="dynamic">动态规划</option></select></label>
+          <label data-for="run plan">拆件意图<textarea rows="3" name="intent" placeholder="可选，描述需要独立活动的部件"></textarea></label>
+          <small data-for="split">优先使用已保存的规划。缺少规划时可自动生成预设。</small>
+          <small data-for="run">完整流程会重新规划。使用已编辑的裁切框请选择「拆件」。</small>
+          <label data-for="run"><input name="apose" type="checkbox">转换为 A-Pose</label>
+        </fieldset>
+        <fieldset data-for="run split">
+          <legend>图层生成</legend>
+          <label data-for="split">后端<select name="backend"><option value="nb3">NB3</option><option value="seethrough">SeeThrough</option></select></label>
+          <label><input name="nine_view" type="checkbox">生成九向参考图</label>
+          <label><input name="native_alpha" type="checkbox" checked>原生透明底（关闭用绿幕）</label>
+          <label data-for="split"><input name="force" type="checkbox">忽略缓存重新生成</label>
+        </fieldset>
+        <fieldset data-for="run refine">
+          <legend>精修</legend>
+          <label><input name="enable_edge_refine" type="checkbox" checked>去白边</label>
+          <label><input name="enable_face_clean" type="checkbox" checked>脸部清理</label>
+          <label><input name="build_psd" type="checkbox" checked>写出分层 PSD</label>
+          <label>最大位移（px）<input type="number" name="max_shift" min="0" placeholder="自动"></label>
+        </fieldset>
+        <fieldset data-for="run rig">
+          <legend>自动建模</legend>
+          <label data-for="run"><input name="rig" type="checkbox" checked>连接 PSD2Live 建模</label>
+          <label data-for="rig">PSD 来源<select name="psd_source"><option value="auto">自动 · 优先精修版</option><option value="model">model.psd</option><option value="input">input.psd</option></select></label>
+          <div id="rigOptions" class="stack">
+            <small class="warning">导入会丢弃 PSD2Live 未保存的编辑，请先保存当前工程。</small>
+            <label>修改器<select name="modifiers"><option>recommended</option><option>minimal</option><option>default</option><option>full</option><option>empty</option></select></label>
+            <span>物理预设</span><div class="checks" id="presets"></div>
+            <span>导出目标</span><div class="checks" id="targets"></div>
+            <label><input name="save_project" type="checkbox" checked>保存 .psd2live 工程</label>
+            <label><input name="render_poses" type="checkbox" checked>渲染多姿态</label>
+            <label><input name="qa" type="checkbox" checked>执行质检</label>
+          </div>
+        </fieldset>
+        <fieldset data-for="run rig qa" id="review">
+          <legend>质检</legend>
+          <label><input name="use_visual_review" type="checkbox">Gemini 视觉审片</label>
+          <label data-for="qa"><input name="live_repair" type="checkbox">连接 MCP 在线修复</label>
+        </fieldset>
+      </div>
+      <div class="dock"><button type="submit" class="primary" id="run">运行所选阶段</button></div>
+    </form>
+  </aside>
+  <section class="bench" aria-label="工作台">
+    <nav role="tablist" aria-label="工作台视图">
+      <button type="button" role="tab" aria-selected="true" aria-controls="canvas">画布与规划</button>
+      <button type="button" role="tab" aria-selected="false" aria-controls="layers">分层与重绘</button>
+      <button type="button" role="tab" aria-selected="false" aria-controls="refine">精修与 PSD</button>
+      <button type="button" role="tab" aria-selected="false" aria-controls="rig">建模与质检</button>
+      <button type="button" role="tab" aria-selected="false" aria-controls="logs">实时日志</button>
+    </nav>
+    <section role="tabpanel" id="canvas"><div class="pane">
+      <div class="row"><h2>原画</h2><span id="dimensions"></span><span class="grow"></span><button type="button" id="save" disabled>保存 plan.json</button></div>
+      <div class="drawing">
+        <div class="board">
+          <svg id="overlay" aria-label="原画与可拖动裁切区域" hidden><image id="original"/></svg>
+          <div id="empty"><svg width="96" height="84" viewBox="0 0 96 84" aria-hidden="true"><g fill="none" stroke="currentColor"><path d="M2 18V5h13m66 0h13v13M2 66v13h13m66 0h13V66M48 0v84M0 42h96" stroke-dasharray="4 3"/><rect x="15" y="12" width="66" height="60"/><circle cx="48" cy="42" r="24"/><path d="M15 72 48 12 81 72Z"/></g></svg>
+            <p id="hint">新建项目后上传立绘</p><button type="button" id="start">新建项目</button>
+          </div>
+        </div>
+        <form id="crops"><h3>裁切区域</h3><small>拖动框体移动，拖动右下角缩放。中心与边长均为归一化数值。</small><div id="boxes"></div></form>
+      </div>
+      <div class="row"><h2 id="planCount">规划图层</h2><search><input type="search" id="planSearch" placeholder="搜索名称或 ID" aria-label="搜索规划图层"></search></div>
+      <div id="planTable"></div>
+    </div></section>
+    <section role="tabpanel" id="layers" hidden="until-found"><div class="pane">
+      <div class="row"><search><input type="search" id="layerSearch" aria-label="搜索分层" placeholder="搜索图层"></search>
+        <select id="filter" aria-label="按状态筛选"><option value="">全部状态</option><option value="ready">已生成</option><option value="pending">待生成</option><option value="failed">失败</option></select>
+        <button type="button" id="redraw">重绘所选图层</button></div>
+      <div id="grid"></div><h2>九向头部参考 · 3 × 3</h2><div id="nine"></div>
+    </div></section>
+    <section role="tabpanel" id="refine" hidden="until-found"><div class="pane">
+      <div class="row"><h2 id="mae">精修结果</h2><span class="grow"></span><div id="download"></div></div>
+      <div class="pair"><div><h3>精修前 · 5× 差异</h3><div id="before"></div></div><div><h3>精修后 · 5× 差异</h3><div id="after"></div></div></div>
+      <h2>逐层位移与回填</h2><div id="offsets"></div>
+    </div></section>
+    <section role="tabpanel" id="rig" hidden="until-found"><div class="pane">
+      <h2>PSD2Live 绑定与导出</h2><p id="binding"></p><div id="exports"></div><div id="loss"></div>
+      <div class="row"><h2 id="verdict">多姿态质检</h2><div id="report"></div></div>
+      <div id="contact"></div><div id="metrics"></div><h2>修复与回滚时间线</h2><ol id="timeline"></ol>
+    </div></section>
+    <section role="tabpanel" id="logs" hidden="until-found"><div class="pane">
+      <div class="row"><h2>任务日志 · 北京时间</h2><progress id="progress" max="100" value="0" aria-label="任务进度"></progress></div>
+      <pre id="terminal" tabindex="0"></pre><h2>历史任务</h2><div id="history"></div>
+    </div></section>
+  </section>
+</main>
+<footer><span class="signal" id="connection">连接中</span><span id="message" role="status" aria-live="polite"></span><span class="grow"></span><span id="stage" aria-live="polite">就绪</span><progress id="bar" max="100" value="0" aria-label="当前进度"></progress></footer>
+<dialog id="newProject" closedby="any" aria-labelledby="newTitle">
+  <form id="newForm" class="stack"><h2 id="newTitle">新建项目</h2>
+    <label>项目 ID<input name="project_id" maxlength="64" required autofocus autocomplete="off"></label>
+    <small>以字母或数字开头，可用点、下划线和短横线，禁止连续点。</small>
+    <div class="row"><button type="button" data-close>取消</button><button type="submit">创建项目</button></div>
+  </form>
+</dialog>
+<dialog id="preferences" closedby="any" aria-labelledby="prefTitle">
+  <form id="config" class="stack" autocomplete="off">
+    <div class="row"><h2 id="prefTitle">工作室设置</h2><span class="grow"></span><button type="button" data-close>关闭</button></div>
+    <label>外观<select id="theme"><option value="auto">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
+    <p id="env"></p><small>凭据仅保留在服务进程内存中。留空保持原值。</small>
+    <label for="key">Gemini API 密钥</label><div class="secret"><input type="password" id="key" name="gemini_api_key" autocomplete="new-password"><button type="button" aria-pressed="false">显示</button></div>
+    <label><input type="checkbox" name="clear_gemini_key">清除 Gemini 密钥</label>
+    <label>规划模型<input name="gemini_planner_model" required></label>
+    <label>图像模型<input name="gemini_image_model" required></label>
+    <label>PSD2Live 本机 MCP 地址<input name="psd2live_endpoint" type="url" required></label>
+    <label for="token">MCP 令牌</label><div class="secret"><input type="password" id="token" name="psd2live_token" autocomplete="new-password"><button type="button" aria-pressed="false">显示</button></div>
+    <label><input type="checkbox" name="clear_psd2live_token">清除 MCP 令牌</label>
+    <button type="submit">保存会话设置</button>
+  </form>
+</dialog>
+<dialog id="viewer" closedby="any" aria-labelledby="caption">
+  <div class="row"><h2 id="caption">高清审图</h2><span class="grow"></span><select id="background" aria-label="审图背景"><option value="checker">棋盘格</option><option value="black">暗房</option><option value="white">白底</option></select><button type="button" id="zoom">原始尺寸</button><button type="button" data-close>关闭</button></div>
+  <div id="lightbox" class="checker"><img id="large" alt="高清预览"></div>
+</dialog>
+</body>
+</html>

@@ -108,14 +108,25 @@ def run_split_stage(client, image_path, plan, work_dir, *, backend="nb3", nine_v
     return report
 
 
+def run_rig_stage(psd_path, output_dir, *, config=None, client=None,
+                  nine_view_sheet_path=None, extra_edits=None):
+    from ..rigging.auto_rigger import run_auto_rig
+
+    return run_auto_rig(psd_path, output_dir, config=config, client=client,
+                        nine_view_sheet_path=nine_view_sheet_path, extra_edits=extra_edits)
+
+
 def run_end_to_end_pipeline(image_path, output_dir, *, client=None, mode="preset", intent="",
                             apose=False, nine_view=False, native_alpha=True,
                             planner_model="gemini-4-neon", image_model="gemini-nano-banana-3",
                             enable_edge_refine=True, enable_face_clean=True,
-                            build_psd=True, max_shift=None) -> PostprocessReport:
+                            build_psd=True, max_shift=None, rig=False,
+                            rig_config=None, rig_client=None) -> PostprocessReport:
     from ..splitters.gemini_client import GoogleGenAIAdapter
     from ..splitters.nb3_splitter import convert_to_apose, plan_with_gemini
 
+    if rig and not build_psd:
+        raise ValueError("--rig requires PSD output, remove --no-psd")
     if max_shift is not None and max_shift < 0:
         raise ValueError("max_shift must be non-negative")
     if client is None:
@@ -126,6 +137,14 @@ def run_end_to_end_pipeline(image_path, output_dir, *, client=None, mode="preset
     plan = plan_with_gemini(client, image_path, mode=mode, intent=intent, planner_model=planner_model)
     split = run_split_stage(client, image_path, plan, root, nine_view=nine_view,
                             native_alpha=native_alpha, image_model=image_model, strict_fail=True)
-    return run_refine_pipeline(split.manifest_path, root, enable_edge_refine=enable_edge_refine,
-                               enable_face_clean=enable_face_clean, build_psd=build_psd,
-                               max_shift=max_shift)
+    report = run_refine_pipeline(split.manifest_path, root, enable_edge_refine=enable_edge_refine,
+                                 enable_face_clean=enable_face_clean, build_psd=build_psd,
+                                 max_shift=max_shift)
+    if rig:
+        from ..rigging.psd2live_mcp import PSD2LiveRigError
+
+        result = run_rig_stage(report.psd_path, root, config=rig_config, client=rig_client,
+                               nine_view_sheet_path=split.nine_view.sheet_path if split.nine_view else None)
+        if any(export.errors for export in result.exports):
+            raise PSD2LiveRigError(f"Export errors, see {root / 'rig_report.json'}", result)
+    return report

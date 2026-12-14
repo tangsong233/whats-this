@@ -1,0 +1,320 @@
+import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
+import json
+from pathlib import Path
+from threading import Thread
+from uuid import uuid4, UUID
+
+from PIL import Image
+import pytest
+
+from wt_live2d.rigging.psd2live_mcp import (
+    PSD2LiveConfigError, PSD2LiveError, PSD2LiveGeometryError,
+    PSD2LiveMCPClient, PSD2LiveOperationError,
+)
+from wt_live2d.schema.rig import EditStep
+
+
+class Service:
+    mode = "core"
+    state = "opaque:0"
+    failure = None
+    violations = False
+    preview_response = None
+    status = "completed"
+    polls = 0
+    generated = False
+    reject_checkout = False
+    rename_export = False
+
+    def __init__(self):
+        self.token = uuid4().hex
+        self.methods = []
+        self.calls = []
+        self.routes = []
+        self.ids = set()
+        self.session = uuid4().hex
+        buf = BytesIO()
+        Image.new("RGBA", (64, 96), "blue").save(buf, format="PNG")
+        self.png = buf.getvalue()
+
+    def client(self, **kwargs):
+        return PSD2LiveMCPClient(self.url, self.token, **kwargs)
+
+    def execute(self, op, req):
+        self.calls.append((op, req))
+        if op == self.failure or (op == "history_checkout" and self.reject_checkout):
+            return {"error": {"code": "blocked", "message": f"failed {op}"}}
+        if op == "workspace_inspect":
+            return {"project_id": "p1", "state": self.state, "generated": self.generated,
+                    "canvas": {"width": 64, "height": 96},
+                    "quality": {"overrides": [], "skeleton": []}}
+        if op == "workspace_overview":
+            return {"project_id": "p1", "state": self.state, "quality": {"score": 93}}
+        if op == "workspace_preview_edits":
+            if self.preview_response is not None:
+                return self.preview_response
+            return {"dry_run": True, "would_change": True, "would_commit": not self.violations,
+                    "changed": ["mesh:1"], "diagnostics": {
+                        "violations": [{"reason": "fold"}] if self.violations else [],
+                        "warnings": [{"reason": "stretch"}],
+                    }}
+        if op == "test_async":
+            return {"id": "job-42", "terminal": False}
+        if op == "job_wait":
+            self.polls += 1
+            if self.polls == 1:
+                return {"id": "job-42", "terminal": False}
+            return {"id": "job-42", "terminal": True, "status": self.status,
+                    "result": {"state": "async-state", "count": 4}}
+        if op == "view_render_poses":
+            viewport = {"mode": "canvas_rect", "left": 0, "top": 0, "width": 64, "height": 96}
+            poses = req.get("poses")
+            if ("canvas_rect" in req or req.get("viewport") != viewport
+                    or not isinstance(poses, list) or not poses
+                    or not all(isinstance(p, dict) and all(isinstance(v, (int, float)) for v in p.values())
+                               for p in poses)):
+                return {"error": {"code": "invalid_request", "message": "invalid viewport or poses"}}
+            return {}
+        if op in ("workspace_list_operations", "workspace_get_operation"):
+            return {}
+        if op != "project_import_psd" and (
+            req.get("project_id") != "p1" or req.get("state") != self.state
+        ):
+            return {"error": {"code": "state_conflict", "message": "stale",
+                              "expected_state": req.get("state"), "actual_state": self.state}}
+        rid = req.get("request_id")
+        if not rid or rid in self.ids or UUID(rid).version != 4:
+            return {"error": {"code": "bad_id", "message": "invalid request_id"}}
+        self.ids.add(rid)
+        self.state = uuid4().hex
+        data = {"project_id": "p1", "state": self.state}
+        if op == "history_checkpoint":
+            data["node_id"] = "node-7"
+        elif op == "material_import":
+            data["material_id"] = "sheet"
+        elif op == "project_save_as":
+            Path(req["path"]).write_text("mock project", encoding="utf-8")
+        elif op == "project_export_target":
+            path = Path(req["path"])
+            if self.rename_export:
+                path = path.with_stem("renamed")
+            path.write_bytes(req["target"].encode())
+            path.with_suffix(path.suffix + ".report.json").write_text(json.dumps({
+                "warnings": [{"message": "simplified"}], "errors": [],
+                "loss_summary": {"target": req["target"], "removed": 2},
+            }), encoding="utf-8")
+        return data
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        svc = self.server.service
+        if self.path != "/mcp":
+            return self.send_error(404)
+        if self.headers.get("Authorization") != f"Bearer {svc.token}":
+            return self.send_error(401)
+        if (self.headers.get("Accept") != "application/json, text/event-stream"
+                or self.headers.get("Content-Type") != "application/json"):
+            return self.send_error(406)
+        rpc = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        method = rpc["method"]
+        svc.methods.append(method)
+        if method != "initialize" and self.headers.get("Mcp-Session-Id") != svc.session:
+            return self.send_error(403)
+        if method == "notifications/initialized" and "id" not in rpc:
+            self.send_response(202)
+            self.end_headers()
+            return
+        if method == "initialize":
+            result = {"protocolVersion": rpc["params"]["protocolVersion"]}
+        elif method == "tools/list":
+            names = ["workspace_inspect", "workspace_overview", "workspace_apply_edits",
+                     "workspace_preview_edits", "workspace_list_operations", "workspace_get_operation"]
+            names += (["workspace_call", "project", "model", "view", "job", "reference",
+                       "history", "material"] if svc.mode == "core"
+                      else ["project_import_psd", "rig_generate", "job_wait", "test_async"])
+            result = {"tools": [{"name": name} for name in names]}
+        elif method == "tools/call":
+            params = rpc["params"]
+            name, args = params["name"], params["arguments"]
+            svc.routes.append((name, args))
+            if name == "workspace_call":
+                op = args["operation"]
+            elif "op" in args:
+                op = name + "_" + args["op"]
+            else:
+                op = name
+            data = svc.execute(op, args["request"])
+            payload = {"operation": op, "ok": "error" not in data}
+            if payload["ok"]:
+                payload["data"] = data
+            else:
+                payload.update(data)
+            result = {"content": []}
+            if op in ("view_render_poses", "workspace_inspect"):
+                if op == "view_render_poses" and payload["ok"]:
+                    result["content"].extend({"type": "image", "mimeType": "image/png",
+                                              "data": base64.b64encode(svc.png).decode()}
+                                             for _ in args["request"]["poses"])
+                result["content"].append({"type": "text", "text": json.dumps(payload)})
+            else:
+                result["structuredContent"] = payload
+        else:
+            return self.send_error(400)
+        body = json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "result": result})
+        sse = method == "tools/call"
+        if sse:
+            body = (': ping\n\ndata: {"method":"notifications/progress"}\n\n'
+                    'event: message\ndata: ' + body + '\n\n')
+        self.send_response(200)
+        if method == "initialize":
+            self.send_header("Mcp-Session-Id", svc.session)
+        self.send_header("Content-Type", "text/event-stream" if sse else "application/json")
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+
+@pytest.fixture
+def service(monkeypatch):
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        svc = server.service = Service()
+        svc.url = f"http://127.0.0.1:{server.server_port}/mcp"
+        monkeypatch.setenv("PSD2LIVE_MCP_ENDPOINT", svc.url)
+        monkeypatch.setenv("PSD2LIVE_MCP_TOKEN", svc.token)
+        thread = Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        try:
+            yield svc
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("mode", ["core", "full"])
+def test_routing_and_session(service, mode):
+    service.mode = mode
+    with PSD2LiveMCPClient() as client:
+        assert client.initialize() == mode
+        client.inspect()
+        assert client.project_id == "p1" and client.state == "opaque:0"
+        client.call("project_import_psd", {"path": "demo.psd"}, with_request_id=True, wait_ms=7)
+        client.call("rig_generate", include_context=True, with_request_id=True, wait_ms=9)
+        client.list_operations(domain="rig", query="generate")
+        client.get_operation("rig_generate")
+    assert service.methods[:3] == ["initialize", "notifications/initialized", "tools/list"]
+    inspect, project, rig, listing, lookup = service.routes
+    assert inspect == ("workspace_inspect", {"request": {"scope": "project"}})
+    assert listing == ("workspace_list_operations", {"request": {"domain": "rig", "query": "generate"}})
+    assert lookup == ("workspace_get_operation", {"request": {"id": "rig_generate"}})
+    if mode == "core":
+        assert project[0] == "project" and project[1]["op"] == "import_psd"
+        assert project[1]["wait_ms"] == 7
+        assert rig[0] == "workspace_call" and rig[1]["operation"] == "rig_generate"
+        assert rig[1]["wait_ms"] == 9
+    else:
+        assert [project[0], rig[0]] == ["project_import_psd", "rig_generate"]
+        assert set(project[1]) == set(rig[1]) == {"request"}
+
+
+@pytest.mark.parametrize("mode", ["core", "full"])
+def test_direct_edit_wait_ms(service, mode):
+    service.mode = mode
+    edits = [{"operation": "rig_deform", "request": {"x": 2}}]
+    with service.client() as client:
+        client.inspect()
+        client.call("workspace_preview_edits", {"edits": edits}, include_context=True, wait_ms=0)
+        client.call("workspace_apply_edits", {"edits": edits, "summary": "batch"},
+                    include_context=True, with_request_id=True, wait_ms=17)
+    preview, apply = service.routes[-2:]
+    assert [preview[0], apply[0]] == ["workspace_preview_edits", "workspace_apply_edits"]
+    for (_, args), wait in [(preview, 0), (apply, 17)]:
+        assert "wait_ms" not in args["request"]
+        if mode == "core":
+            assert args["wait_ms"] == wait
+        else:
+            assert "wait_ms" not in args
+
+
+def test_auth(service):
+    with pytest.raises(PSD2LiveConfigError):
+        PSD2LiveMCPClient(token=" ")
+    with PSD2LiveMCPClient(service.url, uuid4().hex) as client:
+        with pytest.raises(PSD2LiveError, match="401"):
+            client.initialize()
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+def test_job(service, status):
+    service.status = status
+    with service.client(job_poll_timeout_ms=27) as client:
+        if status == "completed":
+            result = client.call("test_async")
+            assert result.data["count"] == 4 and client.state == "async-state"
+        else:
+            with pytest.raises(PSD2LiveOperationError, match=status):
+                client.call("test_async")
+            assert client.state is None
+        assert service.calls[1:] == [("job_wait", {"id": "job-42", "timeout_ms": 27})] * 2
+
+
+def test_job_timeout(service):
+    with service.client(max_job_wait_seconds=0) as client:
+        with pytest.raises(PSD2LiveOperationError, match="job_timeout"):
+            client.call("test_async")
+        assert service.polls == 0
+
+
+def test_compare_and_swap(service):
+    edits = [EditStep(operation="rig_deform", request={"x": n}) for n in (2, 5)]
+    with service.client() as client:
+        client.overview()
+        service.violations = True
+        with pytest.raises(PSD2LiveGeometryError) as exc:
+            client.apply_edits(edits, "blocked")
+        assert exc.value.diagnostics.violations == [{"reason": "fold"}]
+        assert exc.value.diagnostics.would_change and not exc.value.diagnostics.would_commit
+        assert exc.value.diagnostics.changed == ["mesh:1"]
+        assert [op for op, _ in service.calls] == ["workspace_overview", "workspace_preview_edits"]
+        service.violations = False
+        diagnostics = client.preview_edits(edits)
+        assert diagnostics.dry_run and diagnostics.would_change and diagnostics.would_commit
+        assert diagnostics.changed == ["mesh:1"] and diagnostics.violations == []
+        assert diagnostics.warnings == [{"reason": "stretch"}]
+        client.apply_edits(edits, "batch")
+        preview, apply = service.calls[-2:]
+        assert preview[0] == "workspace_preview_edits" and apply[0] == "workspace_apply_edits"
+        assert preview[1]["edits"] == apply[1]["edits"] == [e.model_dump() for e in edits]
+        assert preview[1]["state"] == apply[1]["state"] == "opaque:0"
+        assert client.state == service.state != "opaque:0"
+        with pytest.raises(PSD2LiveOperationError) as exc:
+            client.apply_edits(edits, "stale", state="old", preview_first=False)
+        assert exc.value.code == "state_conflict"
+        assert exc.value.expected_state == "old"
+        assert exc.value.actual_state == client.state == service.state
+
+
+def test_flat_preview_and_nested_precedence(service):
+    edits = [EditStep(operation="rig_deform", request={})]
+    with service.client() as client:
+        client.inspect()
+        service.preview_response = {"would_change": True, "violations": [{"reason": "fold"}]}
+        flat = client.preview_edits(edits)
+        assert flat.would_change and flat.violations == [{"reason": "fold"}]
+        service.preview_response["diagnostics"] = {"violations": []}
+        merged = client.preview_edits(edits)
+        assert merged.would_change and merged.violations == []
+
+
+@pytest.mark.parametrize("invalid", [None, [], "invalid"])
+def test_malformed_preview_does_not_commit(service, invalid):
+    service.preview_response = {"would_commit": True, "diagnostics": invalid}
+    with service.client() as client:
+        client.inspect()
+        with pytest.raises(PSD2LiveError, match="diagnostics"):
+            client.apply_edits([EditStep(operation="rig_deform", request={})], "invalid")
+    assert "workspace_apply_edits" not in dict(service.calls)

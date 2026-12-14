@@ -87,3 +87,27 @@ run_refine_pipeline(merged, "outputs/merged")
 混合时建议在独立目录准备只含精拆层的覆盖清单。先匹配相同 ID，再按非 `other` 角色成组替换，未匹配的新层追加到顶部。粗拆角色按图层名推断，请检查命名和层序。混合清单引用原有文件，需保留两个来源目录。外部适配器面向普通像素层，复杂组混合、蒙版和特效不保证还原。
 
 离线回归使用上文的 pytest 命令。测试注入假 Gemini 客户端，用本地替身脚本验证子进程，并用真实 ag-psd 写出 PSD 后通过 psd-tools 回读。
+
+## Phase 3 · PSD2Live 自动建模和导出
+
+单独启动外部便携版 PSD2Live v3.13.2，启用 Streamable HTTP MCP 服务。仓库不包含 PSD2Live，也不会下载或启动它。服务与 CLI 需要能访问相同的绝对路径。**先保存当前工程**，导入会发送 `discard_unsaved=true`，检查点只能恢复导入并生成 Rig 之后的状态。
+
+在当前 PowerShell 会话中设置服务提供的 `PSD2LIVE_MCP_TOKEN`。下例隐藏输入，令牌只用于 Bearer 认证。默认端点为 `http://127.0.0.1:23871/mcp`，可用 `PSD2LIVE_MCP_ENDPOINT` 覆盖，单独执行 `rig` 时也可以传 `--endpoint`。仅连接可信服务。
+
+```powershell
+$env:PYTHONPATH = "src"
+$env:PSD2LIVE_MCP_TOKEN = [System.Net.NetworkCredential]::new("", (Read-Host "MCP token" -AsSecureString)).Password
+$env:PSD2LIVE_MCP_ENDPOINT = "http://127.0.0.1:23871/mcp"
+
+# 已有分层 PSD，无需调用 Gemini
+.\.venv\Scripts\python.exe -m wt_live2d.cli rig --psd outputs/demo/model.psd --out outputs/rig --modifiers recommended --presets front_hair,back_hair --targets cmo3,moc3 --nine-view-sheet work/demo/nine_view/nine_view_sheet.png
+
+# 从原图开始，沿用 Phase 2 的 Gemini 配置，会调用生成服务
+.\.venv\Scripts\python.exe -m wt_live2d.cli run --image portrait.png --out outputs/full --nine-view --rig --rig-targets cmo3,moc3
+```
+
+默认不添加物理预设。已有九向图可用 `--nine-view-sheet` 挂载为 3×3 参考网格，没有时省略。单独建模可用 `--no-render` 和 `--no-save-project` 跳过姿态渲染和工程保存。导出目标支持 `cmo3,moc3,p2lrt,psd`。串联时 `--rig` 与 `--no-psd` 互斥，省略 `--rig` 时维持原流程。
+
+输出目录中，`model.psd2live` 是工程，`renders/` 存放九姿态渲染返回的 PNG，`exports/<目标>/` 存放模型和对应的 `*.report.json`。检查 `rig_report.json` 中的质量信息、损失摘要和各目标的警告与错误。挂图、预设或编辑失败时会尝试切回 `pre-auto-rig` 检查点，查看 `rolled_back` 和 `rollback_reason` 确认结果。渲染和导出失败不会撤销已完成的编辑。
+
+离线测试使用本机随机端口上的 HTTP 模拟服务，覆盖 core/full 路由、后台任务和回滚。模拟导出文件只用于验证编排，模型兼容性需用外部 PSD2Live 实机验证。

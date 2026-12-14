@@ -7,8 +7,13 @@ import cv2
 from pydantic import ValidationError
 
 from .orchestrator.pipeline import (
-    read_manifest, run_end_to_end_pipeline, run_refine_pipeline, run_split_stage,
+    read_manifest, run_end_to_end_pipeline, run_refine_pipeline, run_rig_stage, run_split_stage,
 )
+from .schema.rig import RigConfig
+
+
+def _csv(value):
+    return [item.strip() for item in value.split(",")]
 
 
 def _generation(args):
@@ -37,12 +42,15 @@ def _generation(args):
         print(report.model_dump_json(indent=2))
         return int(bool(report.failed_layers))
     else:
+        if args.rig and not args.no_psd and not os.getenv("PSD2LIVE_MCP_TOKEN", "").strip():
+            raise ValueError("PSD2LIVE_MCP_TOKEN is required")
         report = run_end_to_end_pipeline(
             args.image, root, mode=args.mode, intent=args.intent, apose=args.apose,
             nine_view=args.nine_view, native_alpha=not args.chroma_fallback,
             planner_model=planner, image_model=model, build_psd=not args.no_psd,
             enable_edge_refine=not args.no_edge_refine, enable_face_clean=not args.no_face_clean,
-            max_shift=args.max_shift)
+            max_shift=args.max_shift, rig=args.rig,
+            rig_config=RigConfig(export_targets=_csv(args.rig_targets)) if args.rig else None)
         print(f"MAE {report.mae_before:.4f} -> {report.mae_after:.4f}")
     return 0
 
@@ -77,8 +85,32 @@ def main(argv=None):
     split.add_argument("--layers")
     split.add_argument("--force", action="store_true")
     run.add_argument("--apose", action="store_true")
+    run.add_argument("--rig", action="store_true", help="run PSD2Live after PSD export")
+    run.add_argument("--rig-targets", default="cmo3,moc3")
+    rig = commands.add_parser("rig", help="model and export a PSD with PSD2Live")
+    rig.add_argument("--psd", required=True)
+    rig.add_argument("--out", required=True)
+    rig.add_argument("--endpoint")
+    rig.add_argument("--nine-view-sheet")
+    rig.add_argument("--modifiers", default="recommended",
+                     choices=("recommended", "empty", "minimal", "default", "full"))
+    rig.add_argument("--presets", default="")
+    rig.add_argument("--targets", default="cmo3,moc3")
+    rig.add_argument("--no-render", action="store_true")
+    rig.add_argument("--no-save-project", action="store_true")
     args = parser.parse_args(argv)
     try:
+        if args.command == "rig":
+            config = RigConfig(
+                endpoint=args.endpoint, modifiers=args.modifiers,
+                simulation_presets=_csv(args.presets) if args.presets else [],
+                export_targets=_csv(args.targets), render_poses=not args.no_render,
+                save_project=not args.no_save_project,
+            )
+            report = run_rig_stage(args.psd, args.out, config=config,
+                                   nine_view_sheet_path=args.nine_view_sheet)
+            print(report.model_dump_json(indent=2))
+            return int(any(export.errors for export in report.exports))
         if args.command in ("plan", "split", "run"):
             return _generation(args)
         if args.command == "validate-manifest":
@@ -94,6 +126,8 @@ def main(argv=None):
         return 0
     except ValidationError as exc:
         label = "manifest" if args.command in ("refine", "validate-manifest") else "plan"
+        if args.command == "rig" or (args.command == "run" and args.rig and exc.title == "RigConfig"):
+            label = "rig"
         print(f"invalid {label}:", exc, file=sys.stderr)
     except (ValueError, RuntimeError, OSError, cv2.error) as exc:
         label = "refine" if args.command == "validate-manifest" else args.command

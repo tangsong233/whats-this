@@ -1,7 +1,10 @@
 from io import BytesIO
+import json
+from unittest.mock import Mock
 from pathlib import Path
 import sys
 
+import httpx
 import numpy as np
 from PIL import Image
 from psd_tools import PSDImage
@@ -13,7 +16,7 @@ from wt_live2d.orchestrator.pipeline import (
     load_images, read_manifest, run_end_to_end_pipeline, run_refine_pipeline,
 )
 from wt_live2d.schema.split import SplitPlan
-from wt_live2d.splitters import nb3_splitter as nb
+from wt_live2d.splitters import gemini_client as gc, nb3_splitter as nb
 from wt_live2d.splitters.seethrough_adapter import _role, merge_hybrid_layers, run_seethrough_split
 
 
@@ -351,3 +354,140 @@ def test_external_failure_cleanup(portrait, workspace, monkeypatch):
         run_seethrough_split(portrait, plan, workspace)
     assert not list(workspace.glob(".wt-*"))
     assert not (workspace / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("explicit,expected", [(True, True), (False, False), (None, True)])
+def test_vertex_options(monkeypatch, explicit, expected):
+    factory = Mock()
+    monkeypatch.setattr(gc.genai, "Client", factory)
+    monkeypatch.setenv("GEMINI_VERTEXAI", "YeS")
+    client = gc.GoogleGenAIAdapter("offline", vertexai=explicit)
+    opts = factory.call_args.kwargs
+    assert opts.get("vertexai", False) is expected
+    assert opts["http_options"] == {"timeout": 300000, "api_version": "v1beta1" if expected else "v1beta"}
+    client.close()
+    factory.return_value.close.assert_called_once()
+
+
+@pytest.mark.parametrize("url", ["http://example.org", "ftp://localhost", "http://localhost.evil",
+                                 "https://user@host", "https://host/?q=1", "http://[::1]#x",
+                                 "http://", "https://host:bad", "http://evil\\@localhost"])
+def test_reject_gateway(url):
+    with pytest.raises(ValueError):
+        gc.OpenAICompatPlannerAdapter(url)
+
+
+def test_planner_payload_and_fallback(portrait):
+    plan = subset(portrait, "033_face_base")
+    requests = []
+
+    def respond(request):
+        assert request.headers["authorization"] == "Bearer offline"
+        if request.method == "GET":
+            assert request.url.path == "/v1/models"
+            return httpx.Response(200, json={"data": [{"id": "vision"}, {"id": 3}]})
+        assert request.url.path == "/v1/chat/completions"
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return httpx.Response(400, text="Unsupported response_format")
+        content = [{"text": "```json\n"}, {"text": plan.model_dump_json() + "\n```"}]
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        adapter = gc.OpenAICompatPlannerAdapter("http://127.0.0.1:3425/v1/", "offline",
+                                                max_retries=0, http_client=http)
+        assert adapter.list_models() == ["vision"]
+        with pytest.raises(ValueError):
+            adapter.plan_json("vision", "plan", [], SplitPlan)
+        assert adapter.plan_json("vision", "plan", [b"a", b"b"], SplitPlan) == plan
+        with pytest.raises(NotImplementedError):
+            adapter.generate_image()
+        adapter.close()
+        assert not http.is_closed
+    first, second = requests
+    assert first.pop("response_format") == {"type": "json_object"} and second == first
+    assert first["temperature"] == 0 and first["max_tokens"] == 8192
+    system, user = first["messages"]
+    assert system["role"] == "system" and json.dumps(SplitPlan.model_json_schema()) in system["content"]
+    assert user["role"] == "user"
+    a, b, text = user["content"]
+    assert [x["image_url"]["url"] for x in (a, b)] == ["data:image/png;base64,YQ==", "data:image/png;base64,Yg=="]
+    assert text == {"type": "text", "text": "plan"}
+
+
+@pytest.mark.parametrize("status,body,count", [(401, "", 1), (403, "", 1), (400, "", 1),
+                                             (429, "", 3), (503, "", 3), (200, "not JSON", 3),
+                                             (200, "{}", 3)])
+def test_planner_failures(status, body, count, monkeypatch):
+    delay = Mock()
+    monkeypatch.setattr(gc.time, "sleep", delay)
+    key = "test-secret"
+    handler = Mock(side_effect=lambda req: httpx.Response(
+        status, json={"choices": [{"message": {"content": body + key}}]}))
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        client = gc.OpenAICompatPlannerAdapter("http://[::1]/v1", key, http_client=http)
+        with pytest.raises(gc.GeminiGenerationError) as error:
+            client.plan_json("model", "text", b"image", SplitPlan)
+        assert key not in str(error.value)
+        assert handler.call_count == count
+        assert [c.args[0] for c in delay.call_args_list] == [1, 2][:count-1]
+
+
+def test_timeout_then_text(portrait):
+    plan = subset(portrait, "033_face_base")
+    content = "Here is the plan:\n" + plan.model_dump_json() + "\nDone"
+    handler = Mock(side_effect=[httpx.ReadTimeout("offline"),
+                                httpx.Response(200, json={"choices": [{"message": {"content": content}}]})])
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        client = gc.OpenAICompatPlannerAdapter("https://example.org", http_client=http, backoff_seconds=0)
+        assert client.plan_json("model", "text", b"x", SplitPlan) == plan
+        assert handler.call_count == 2
+
+
+def test_composite_and_dynamic_pipeline(portrait, workspace):
+    planner = Mock()
+    planner.plan_json.return_value = subset(portrait, "033_face_base")
+    images = OfflineClient()
+    report = run_end_to_end_pipeline(portrait, workspace, client=images, planner_client=planner,
+                                     mode="dynamic", build_psd=False)
+    assert len(report.layers) == len(images.calls) == 1
+    planner.plan_json.assert_called_once()
+    planner.close.assert_not_called()
+    gc.CompositeGeminiClient(planner, planner).close()
+    planner.close.assert_called_once()
+    with pytest.raises(ValueError):
+        gc.CompositeGeminiClient(None).plan_json()
+    with pytest.raises(ValueError):
+        gc.CompositeGeminiClient(planner).generate_image()
+
+
+def test_cli_compat(monkeypatch, portrait, workspace):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("WT_PLANNER_BACKEND", "openai_compat")
+    monkeypatch.setenv("WT_PLANNER_BASE_URL", "http://localhost:3425/v1")
+    monkeypatch.setenv("WT_PLANNER_API_KEY", "offline")
+    monkeypatch.setenv("WT_PLANNER_MODEL", "preferred")
+    monkeypatch.setenv("GEMINI_PLANNER_MODEL", "fallback")
+    planner = Mock()
+    planner.plan_json.return_value = subset(portrait, "033_face_base")
+    factory = Mock(return_value=planner)
+    monkeypatch.setattr(gc, "OpenAICompatPlannerAdapter", factory)
+    common = ["--image", str(portrait), "--out", str(workspace), "--mode", "dynamic"]
+    assert main(["plan", *common]) == 0
+    factory.assert_called_once_with("http://localhost:3425/v1", "offline")
+    assert planner.plan_json.call_args.args[0] == "preferred"
+    for command, args, field, config in [
+        ("qa", ["--visual-review"], "gemini_client", "config"),
+        ("rig", ["--psd", "fake.psd", "--qa-visual-review"], "qa_client", "qa_config"),
+    ]:
+        stage = Mock()
+        stage.return_value.exports = []
+        monkeypatch.setattr(f"wt_live2d.cli.run_{command}_stage", stage)
+        assert main([command, "--out", str(workspace), *args]) == 0
+        assert stage.call_args.kwargs[field] is planner
+        assert stage.call_args.kwargs[config].reviewer_model == "preferred"
+    images = OfflineClient()
+    monkeypatch.setattr(gc, "GoogleGenAIAdapter", lambda: images)
+    assert main(["run", *common, "--no-psd"]) == 0
+    assert len(images.calls) == 1 and planner.plan_json.call_count == 2
+    assert planner.close.call_count == 4

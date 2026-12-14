@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 from pathlib import Path
 import sys
@@ -18,24 +19,43 @@ def _csv(value):
 
 
 def _qa_config(visual_review, **options):
+    from .splitters.gemini_client import planner_model_from_env
+
     return QAConfig(use_visual_review=visual_review,
-                    reviewer_model=os.getenv("GEMINI_PLANNER_MODEL") or QAConfig().reviewer_model,
+                    reviewer_model=planner_model_from_env(QAConfig().reviewer_model),
                     **options)
 
 
 def _generation(args):
     from .schema.split import SplitPlan
     from .splitters.base import write_json
-    from .splitters.gemini_client import GoogleGenAIAdapter
+    from .splitters.gemini_client import (
+        GoogleGenAIAdapter, _close, build_planner_client_from_env, planner_model_from_env,
+    )
     from .splitters.nb3_splitter import IMAGE_MODEL, PLANNER_MODEL, plan_with_gemini
 
-    planner = os.getenv("GEMINI_PLANNER_MODEL") or PLANNER_MODEL
+    planner = planner_model_from_env(PLANNER_MODEL)
     model = os.getenv("GEMINI_IMAGE_MODEL") or IMAGE_MODEL
     root = Path(args.out)
-    if args.command == "plan":
-        client = GoogleGenAIAdapter() if args.mode == "dynamic" else None
-        plan = plan_with_gemini(client, args.image, mode=args.mode, intent=args.intent,
-                                planner_model=planner)
+    if args.command in ("export-prompt-pack", "import-layer"):
+        from .splitters.prompt_pack import export_prompt_pack, import_layer_image
+
+        plan = SplitPlan.model_validate_json(Path(args.plan).read_bytes())
+        if args.command == "export-prompt-pack":
+            result = export_prompt_pack(args.image, plan, root,
+                                        layer_ids=_csv(args.layers) if args.layers is not None else None)
+        else:
+            path = Path(args.file)
+            result = import_layer_image(path.read_bytes(), args.image, plan, root, filename=path.name,
+                                        part_id=args.part_id, matte_mode=args.matte, placement=args.placement)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif args.command == "plan":
+        client = build_planner_client_from_env() if args.mode == "dynamic" else None
+        try:
+            plan = plan_with_gemini(client, args.image, mode=args.mode, intent=args.intent,
+                                    planner_model=planner)
+        finally:
+            _close(client)
         root.mkdir(parents=True, exist_ok=True)
         write_json(root / "plan.json", plan.model_dump())
         print(root / "plan.json")
@@ -43,9 +63,12 @@ def _generation(args):
         plan = SplitPlan.model_validate_json(Path(args.plan).read_bytes())
         client = GoogleGenAIAdapter() if args.backend == "nb3" or args.nine_view else None
         ids = [key.strip() for key in args.layers.split(",")] if args.layers is not None else None
-        report = run_split_stage(
-            client, args.image, plan, root, backend=args.backend, nine_view=args.nine_view,
-            native_alpha=not args.chroma_fallback, layer_ids=ids, force=args.force, image_model=model)
+        try:
+            report = run_split_stage(
+                client, args.image, plan, root, backend=args.backend, nine_view=args.nine_view,
+                native_alpha=not args.chroma_fallback, layer_ids=ids, force=args.force, image_model=model)
+        finally:
+            _close(client)
         print(report.model_dump_json(indent=2))
         return int(bool(report.failed_layers))
     else:
@@ -80,9 +103,18 @@ def main(argv=None):
     plan = commands.add_parser("plan", help="prepare an offline preset or dynamic split plan")
     split = commands.add_parser("split", help="generate layers and a manifest")
     run = commands.add_parser("run", help="plan, split, refine and export")
-    for command in (refine, plan, split, run):
+    pack = commands.add_parser("export-prompt-pack", help="export references and browser prompts")
+    layer = commands.add_parser("import-layer", help="matte and place a generated layer")
+    pack.add_argument("--layers")
+    layer.add_argument("--file", required=True)
+    layer.add_argument("--part-id")
+    layer.add_argument("--matte", choices=("auto", "alpha", "chroma", "raw"), default="auto")
+    layer.add_argument("--placement", choices=("auto", "crop", "canvas"), default="auto")
+    for command in (pack, layer):
+        command.add_argument("--plan", required=True)
+    for command in (refine, plan, split, run, pack, layer):
         command.add_argument("--out", required=True)
-    for command in (plan, split, run):
+    for command in (plan, split, run, pack, layer):
         command.add_argument("--image", required=True)
     for command in (plan, run):
         command.add_argument("--mode", choices=("preset", "dynamic"), default="preset")
@@ -135,7 +167,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command in ("run", "rig"):
         args.qa = args.qa or args.qa_visual_review
+    reviewer = None
     try:
+        if ((args.command == "qa" and args.visual_review)
+                or (args.command == "rig" and args.qa_visual_review)):
+            from .splitters.gemini_client import build_planner_client_from_env, planner_backend
+
+            if planner_backend() == "openai_compat":
+                reviewer = build_planner_client_from_env()
         if args.command == "panel":
             from .panel.server import create_panel_server
 
@@ -157,7 +196,7 @@ def main(argv=None):
                 max_border_clip_ratio=args.max_border_clip, min_visual_score=args.min_visual_score,
                 allow_export_warnings=not args.fail_on_export_warnings)
             report = run_qa_stage(
-                args.out, config=config, endpoint=args.endpoint,
+                args.out, config=config, gemini_client=reviewer, endpoint=args.endpoint,
                 render_paths=_csv(args.renders) if args.renders else None,
                 rig_report_path=args.rig_report, postprocess_report_path=args.postprocess_report,
                 reference_image_path=args.reference, nine_view_sheet_path=args.nine_view_sheet)
@@ -170,12 +209,12 @@ def main(argv=None):
                 export_targets=_csv(args.targets), render_poses=not args.no_render,
                 save_project=not args.no_save_project,
             )
-            report = run_rig_stage(args.psd, args.out, config=config,
+            report = run_rig_stage(args.psd, args.out, config=config, qa_client=reviewer,
                                    qa=args.qa, qa_config=_qa_config(args.qa_visual_review),
                                    nine_view_sheet_path=args.nine_view_sheet)
             print(report.model_dump_json(indent=2))
             return int(any(export.errors for export in report.exports))
-        if args.command in ("plan", "split", "run"):
+        if args.command in ("plan", "split", "run", "export-prompt-pack", "import-layer"):
             return _generation(args)
         if args.command == "validate-manifest":
             manifest = read_manifest(args.manifest)
@@ -198,6 +237,9 @@ def main(argv=None):
     except (ValueError, RuntimeError, OSError, cv2.error) as exc:
         label = "refine" if args.command == "validate-manifest" else args.command
         print(f"{label} error:", exc, file=sys.stderr)
+    finally:
+        if reviewer is not None:
+            reviewer.close()
     return 1
 
 

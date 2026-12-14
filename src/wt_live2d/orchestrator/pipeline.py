@@ -147,14 +147,14 @@ def run_rig_stage(psd_path, output_dir, *, config=None, client=None,
         return rig
 
 
-def run_end_to_end_pipeline(image_path, output_dir, *, client=None, mode="preset", intent="",
+def run_end_to_end_pipeline(image_path, output_dir, *, client=None, planner_client=None, mode="preset", intent="",
                             apose=False, nine_view=False, native_alpha=True,
                             planner_model="gemini-4-neon", image_model="gemini-nano-banana-3",
                             enable_edge_refine=True, enable_face_clean=True,
                             build_psd=True, max_shift=None, rig=False,
                             rig_config=None, rig_client=None, qa=False, qa_config=None,
                             qa_client=None) -> PostprocessReport:
-    from ..splitters.gemini_client import GoogleGenAIAdapter
+    from ..splitters.gemini_client import build_gemini_client_from_env, _close
     from ..splitters.nb3_splitter import convert_to_apose, plan_with_gemini
 
     if qa and not rig:
@@ -165,24 +165,30 @@ def run_end_to_end_pipeline(image_path, output_dir, *, client=None, mode="preset
         raise ValueError("--rig requires PSD output, remove --no-psd")
     if max_shift is not None and max_shift < 0:
         raise ValueError("max_shift must be non-negative")
-    if client is None:
-        client = GoogleGenAIAdapter()
-    root = Path(output_dir)
-    if apose:
-        image_path = convert_to_apose(client, image_path, root / "apose.png", image_model=image_model)
-    plan = plan_with_gemini(client, image_path, mode=mode, intent=intent, planner_model=planner_model)
-    split = run_split_stage(client, image_path, plan, root, nine_view=nine_view,
-                            native_alpha=native_alpha, image_model=image_model, strict_fail=True)
-    report = run_refine_pipeline(split.manifest_path, root, enable_edge_refine=enable_edge_refine,
-                                 enable_face_clean=enable_face_clean, build_psd=build_psd,
-                                 max_shift=max_shift)
-    if rig:
-        from ..rigging.psd2live_mcp import PSD2LiveRigError
+    owned = client is None
+    if owned:
+        client = build_gemini_client_from_env()
+    planner = planner_client or client
+    try:
+        root = Path(output_dir)
+        if apose:
+            image_path = convert_to_apose(client, image_path, root / "apose.png", image_model=image_model)
+        plan = plan_with_gemini(planner, image_path, mode=mode, intent=intent, planner_model=planner_model)
+        split = run_split_stage(client, image_path, plan, root, nine_view=nine_view,
+                                native_alpha=native_alpha, image_model=image_model, strict_fail=True)
+        report = run_refine_pipeline(split.manifest_path, root, enable_edge_refine=enable_edge_refine,
+                                     enable_face_clean=enable_face_clean, build_psd=build_psd,
+                                     max_shift=max_shift)
+        if rig:
+            from ..rigging.psd2live_mcp import PSD2LiveRigError
 
-        result = run_rig_stage(report.psd_path, root, config=rig_config, client=rig_client,
-                               qa=qa, qa_config=qa_config, qa_client=client if qa_client is None else qa_client,
-                               reference_image_path=image_path, postprocess_report_path=root / "postprocess_report.json",
-                               nine_view_sheet_path=split.nine_view.sheet_path if split.nine_view else None)
-        if any(export.errors for export in result.exports):
-            raise PSD2LiveRigError(f"Export errors, see {root / 'rig_report.json'}", result)
-    return report
+            result = run_rig_stage(report.psd_path, root, config=rig_config, client=rig_client,
+                                   qa=qa, qa_config=qa_config, qa_client=planner if qa_client is None else qa_client,
+                                   reference_image_path=image_path, postprocess_report_path=root / "postprocess_report.json",
+                                   nine_view_sheet_path=split.nine_view.sheet_path if split.nine_view else None)
+            if any(export.errors for export in result.exports):
+                raise PSD2LiveRigError(f"Export errors, see {root / 'rig_report.json'}", result)
+        return report
+    finally:
+        if owned:
+            _close(client)

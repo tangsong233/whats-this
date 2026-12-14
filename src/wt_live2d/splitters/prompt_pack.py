@@ -10,10 +10,10 @@ from zipfile import ZipFile
 import numpy as np
 from PIL import Image, ImageColor
 
-from ..schema.split import SplitPlan
+from ..schema.split import NineViewReport, SplitPlan, SplitRunReport
 from . import image_ops as ops
 from .base import load_mit_presets, write_json
-from .nb3_splitter import _matte, _on_background, _png, _read, _request_parts
+from .nb3_splitter import _matte, _on_background, _png, _read, _request_parts, build_ref8_anatomy_cues
 
 _TEMPLATES = load_mit_presets()["templates"]
 _CROPS = ("face_zoom", "head_crop", "upper_crop", "lower_crop")
@@ -78,7 +78,37 @@ def _atomic(path):
         temp.unlink(missing_ok=True)
 
 
-def _markdown(items, refs):
+_DIRECTIONS = ("l", "r", "u", "d", "ul", "ur", "dl", "dr")
+
+
+def build_nine_view_entries(plan: SplitPlan, canvas_width: int, canvas_height: int, *,
+                            angle_x: int = 30, angle_y: int = 20, chroma_key_hex: str | None = None) -> list[dict]:
+    bg = _key(plan, chroma_key_hex)
+    box = ops.compute_crop_box(plan.recommended_crops.head_crop, canvas_width, canvas_height)
+    presets = load_mit_presets()
+    directions = {d["key"]: d for d in presets["ref8_directions"]}
+    parents = presets["ref8_diagonal_parents"]
+    labels = (f"左转 (-{angle_x}°)", f"右转 (+{angle_x}°)", f"抬头 (+{angle_y}°)", f"低头 (-{angle_y}°)",
+              "左上", "右上", "左下", "右下")
+    entries = []
+    for key, label in zip(_DIRECTIONS, labels):
+        direction = directions[key]
+        x, y = direction["sx"] * angle_x, direction["sy"] * angle_y
+        template = "head_8dir_diagonal" if key in parents else "head_8dir"
+        prompt = _TEMPLATES[template].format(
+            ax_signed=x, ay_signed=y, bg_hex=bg,
+            anatomy_cues=build_ref8_anatomy_cues(direction, angle_x, angle_y),
+            axis_lock_rule="Zero pitch and roll." if x else "Zero yaw and roll.")
+        notes = "请附上 refs/head_crop.png。"
+        if key in parents:
+            notes += "可依次附上正交参考图 " + "、".join(f"nine_{k}.png" for k in parents[key]) + "。"
+        entries.append(dict(key=key, label=label, parents=["c", *parents.get(key, [])],
+                            expected_filename=f"nine_{key}.png", ref_key="head_crop", aspect_ratio="1:1",
+                            recommended_size=ops.choose_api_image_size(box[2]), prompt=prompt, notes=notes))
+    return entries
+
+
+def _markdown(items, refs, nine):
     lines = ["# NB3 / Google Flow 图层提示词", ""]
     for item in items:
         lines.extend([f"## {item['group'] or '其他'} / {item['name']} ({item['id']})", "",
@@ -86,6 +116,10 @@ def _markdown(items, refs):
                       f"（{item['aspect_ratio']}，{item['recommended_size']}）", "", item["notes"], ""])
         for label, field in (("纯色背景", "prompt_chroma"), ("原生透明", "prompt_transparent")):
             lines.extend([f"### {label}", "", "~~~text", item[field].strip(), "~~~", ""])
+    lines.extend(["## 九向头部参考（3×3）", ""])
+    for item in nine:
+        lines.extend([f"### {item['label']} → `{item['expected_filename']}`", "", item["notes"], "",
+                      "~~~text", item["prompt"].strip(), "~~~", ""])
     return "\n".join(lines)
 
 
@@ -126,14 +160,16 @@ def export_prompt_pack(image_path, plan: SplitPlan, work_dir, *, layer_ids=None,
         save("rear_hair_ref", pixels)
     entries = build_prompt_entries(plan, w, h, rear_hair_ref_available=bool(hair), chroma_key_hex=key)
     items = [item for item in entries if selected is None or item["id"] in selected]
-    data = dict(schema_version="1.0", canvas_width=w, canvas_height=h, chroma_key_hex=key,
+    nine = build_nine_view_entries(plan, w, h, chroma_key_hex=key)
+    data = dict(nine_view=dict(angle_x=30, angle_y=20, ref_key="head_crop", items=nine),
+                schema_version="1.0", canvas_width=w, canvas_height=h, chroma_key_hex=key,
                 references=refs, items=items, zip_path="prompt_pack/prompt_pack.zip")
     write_json(pack / "prompt_pack.json", data)
-    (pack / "prompts.md").write_text(_markdown(items, refs), encoding="utf-8", newline="\n")
+    (pack / "prompts.md").write_text(_markdown(items, refs, nine), encoding="utf-8", newline="\n")
     with _atomic(root / data["zip_path"]) as temp:
         with ZipFile(temp, "w") as archive:
             archive.writestr("README.txt", "打开 prompts.md，上传对应参考图并复制一种提示词。"
-                             "按目标文件名保存结果，用 import-layer 导入。\n")
+                             "按目标文件名保存结果，图层用 import-layer、九向参考用 import-nine-view 导入。\n")
             for name in ("prompts.md", "prompt_pack.json", *refs.values()):
                 archive.write(pack / name, name)
     return data
@@ -166,7 +202,9 @@ def _decode(data):
             image.verify()
         with Image.open(BytesIO(data), formats=formats) as image:
             return image.convert("RGBA")
-    except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
+    except Image.DecompressionBombError as exc:
+        raise ValueError("Image exceeds 64 million pixels") from exc
+    except (OSError, SyntaxError) as exc:
         raise ValueError("Invalid PNG, JPEG or WEBP image") from exc
 
 
@@ -234,3 +272,58 @@ def import_layer_image(image_bytes: bytes, source_image_path, plan: SplitPlan, w
     return dict(part_id=part_id, name=part.name, layer_path=files[part_id],
                 placement=placement, matte_applied=applied, ready_count=len(files),
                 total_count=len(parts), manifest_path=str(manifest_path))
+
+
+def match_nine_view_key(filename: str) -> str:
+    stem = Path(filename).stem.lower()
+    if stem in ("nine_view_sheet", "nine_sheet", "sheet") or "3x3" in stem:
+        return "sheet"
+    keys = set(re.split("[^a-z0-9]+", stem)).intersection(("c", *_DIRECTIONS))
+    if len(keys) != 1:
+        raise ValueError("无法唯一识别九向方向，请指定方向或使用 nine_ul.png 等文件名")
+    return keys.pop()
+
+
+def import_nine_view_image(image_bytes: bytes, source_image_path, plan: SplitPlan, work_dir, *,
+                           view_key: str = "auto", filename: str | None = None, cell_size: int = 512,
+                           chroma_key_hex: str | None = None) -> dict:
+    if not view_key or view_key == "auto":
+        view_key = match_nine_view_key(filename or "")
+    if view_key not in ("sheet", "c", *_DIRECTIONS) or cell_size < 64:
+        raise ValueError("无效的九向方向或单格尺寸")
+    image = _decode(image_bytes)
+    fill = ImageColor.getcolor(_key(plan, chroma_key_hex), "RGBA")
+    root = Path(work_dir)
+    report_path = root / "split_report.json"
+    report = json.loads(report_path.read_bytes()) if report_path.exists() else SplitRunReport(
+        backend="manual", plan_path=str(root / "plan.json"), manifest_path=str(root / "manifest.json"),
+        generated_layers=[], skipped_cached_layers=[], failed_layers={}).model_dump()
+    with Image.open(source_image_path) as source:
+        box = ops.compute_crop_box(plan.recommended_crops.head_crop, *source.size)
+    size = (box[2], box[2])
+    folder = root / "nine_view"
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = {k: folder / f"{k}.png" for k in ("c", *_DIRECTIONS)}
+    sheet = folder / "nine_view_sheet.png"
+    if view_key != "c" and not paths["c"].exists():
+        center = ops.extract_square_crop(_on_background(_read(source_image_path), fill), box, fill)
+        with _atomic(paths["c"]) as temp:
+            temp.write_bytes(_png(center))
+    saved = sheet
+    if view_key != "sheet":
+        saved = paths[view_key]
+        with _atomic(saved) as temp:
+            image.resize(size, Image.Resampling.LANCZOS).save(temp, "PNG")
+        blank = Image.new("RGBA", size)
+        tiles = {k: _read(path) if path.is_file() else blank for k, path in paths.items()}
+        image = ops.stitch_nine_view_sheet(tiles, cell_size)
+    with _atomic(sheet) as temp:
+        image.save(temp, "PNG")
+    views = {k: str(path) for k, path in paths.items() if path.is_file()}
+    report["nine_view"] = NineViewReport(angle_x=30, angle_y=20, center_path=views["c"],
+                                         views=views, sheet_path=str(sheet)).model_dump()
+    write_json(report_path, report)
+    missing = [k for k in _DIRECTIONS if k not in views]
+    return dict(view_key=view_key, saved_path=saved.relative_to(root).as_posix(),
+                sheet_path=sheet.relative_to(root).as_posix(), completed_views=list(views),
+                missing_views=missing, complete=view_key == "sheet" or not missing)

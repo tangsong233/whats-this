@@ -9,8 +9,9 @@ from PIL import Image
 
 from wt_live2d.cli import main
 from wt_live2d.orchestrator.pipeline import run_refine_pipeline
-from wt_live2d.splitters.nb3_splitter import build_preset_plan
+from wt_live2d.splitters.nb3_splitter import build_preset_plan, generate_nine_view_sheet
 from wt_live2d.splitters.prompt_pack import (
+    build_nine_view_entries, import_nine_view_image, match_nine_view_key,
     build_prompt_entries, export_prompt_pack, import_layer_image, match_part_id,
 )
 
@@ -172,3 +173,91 @@ def test_preset_rear_reference_uses_head_crop(drawing):
     with Image.open(root / "prompt_pack" / data["references"][rear["ref_key"]]) as image:
         assert image.size == (rear["box"][2],) * 2
         assert image.getpixel((image.width // 2, image.height // 2)) == (0, 255, 0, 255)
+
+
+def test_nine_prompt_pack(drawing):
+    source, plan, root = drawing
+    entries = build_nine_view_entries(plan, 80, 120)
+    assert [i["key"] for i in entries] == "l r u d ul ur dl dr".split()
+    assert entries[0]["parents"] == ["c"] and entries[4]["parents"] == ["c", "l", "u"]
+
+    class Recorder:
+        calls = []
+
+        def generate_image(self, model, prompt, refs, **options):
+            self.calls.append((prompt, refs, options["image_size"]))
+            return encode(Image.new("RGB", (60, 60), (len(self.calls), 0, 0)))
+
+    client = Recorder()
+    report = generate_nine_view_sheet(client, source, plan.recommended_crops, root / "auto",
+                                      chroma_key_hex=plan.chroma_key_hex, cell_size=64)
+    for item, (prompt, refs, size) in zip(entries, client.calls, strict=True):
+        assert item["prompt"] == prompt and item["recommended_size"] == size
+        assert refs == [Path(report.views[key]).read_bytes() for key in item["parents"]]
+    assert all(i["aspect_ratio"] == "1:1" and i["recommended_size"] and i["ref_key"] == "head_crop"
+               and "refs/head_crop.png" in i["notes"] for i in entries)
+    data = export_prompt_pack(source, plan, root, layer_ids=["bang"])
+    assert data["nine_view"] == dict(angle_x=30, angle_y=20, ref_key="head_crop", items=entries)
+    with ZipFile(root / data["zip_path"]) as z:
+        md = z.read("prompts.md").decode()
+        assert "## 九向头部参考（3×3）" in md
+        assert json.loads(z.read("prompt_pack.json"))["nine_view"] == data["nine_view"]
+        for item in entries:
+            assert item["prompt"].strip() in md and item["expected_filename"] in md
+
+
+def test_nine_filenames():
+    for name, key in [("nine_view_sheet.PNG", "sheet"), ("nine_sheet.png", "sheet"), ("sheet.jpg", "sheet"),
+                      ("flow3X3.png", "sheet"), ("UL.png", "ul"), ("flow-nine_DR-2.jpg", "dr"), ("c.webp", "c")]:
+        assert match_nine_view_key(name) == key
+    for name in ("", "girl.png", "nine_ul-r.png", "u-d.png", "nine_ul2.png"):
+        with pytest.raises(ValueError):
+            match_nine_view_key(name)
+
+
+def test_nine_progress(drawing):
+    from wt_live2d.schema.split import SplitRunReport
+
+    source, plan, root = drawing
+    raw = encode(Image.new("RGB", (30, 50), "blue"))
+    for options in (dict(view_key="../x"), dict(view_key="l", cell_size=63), dict(filename="unknown.png")):
+        with pytest.raises(ValueError):
+            import_nine_view_image(raw, *drawing, **options)
+    with pytest.raises(ValueError):
+        import_nine_view_image(b"bad", *drawing, view_key="l")
+    assert not (root / "nine_view").exists()
+    report = root / "split_report.json"
+    for index, key in enumerate("l r u d ul ur dl dr".split(), 1):
+        result = import_nine_view_image(raw, *drawing, filename=f"nine_{key}.png", cell_size=64)
+        assert result["complete"] == (index == 8)
+        assert len(result["missing_views"]) == 8 - index
+        assert result["saved_path"] == f"nine_view/{key}.png"
+        state = SplitRunReport.model_validate_json(report.read_bytes())
+        assert state.backend == "manual" and list(state.nine_view.views) == result["completed_views"]
+        if index == 1:
+            with Image.open(root / result["sheet_path"]) as sheet:
+                assert sheet.size == (192, 192)
+                assert sheet.getpixel((32, 96)) == (0, 0, 255, 255)
+                assert sheet.getpixel((96, 96))[3] == 255 and sheet.getpixel((160, 96))[3] == 0
+            state.generated_layers = ["bang"]
+            state.skipped_cached_layers = ["eye"]
+            state.failed_layers = {"dim": "error"}
+            report.write_bytes(state.model_dump_json().encode())
+    assert state.generated_layers == ["bang"] and state.skipped_cached_layers == ["eye"]
+    assert state.failed_layers == {"dim": "error"} and len(state.nine_view.views) == 9
+
+
+def test_nine_sheet_cli(drawing, capsys):
+    source, plan, root = drawing
+    file = root / "custom.webp"
+    file.write_bytes(encode(Image.new("RGBA", (93, 96), (1, 2, 3, 70)), "WEBP"))
+    (root / "plan.json").write_bytes(plan.model_dump_json().encode())
+    assert main(["import-nine-view", "--image", str(source), "--out", str(root), "--plan", str(root / "plan.json"),
+                 "--file", str(file), "--view", "sheet"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["complete"] and result["completed_views"] == ["c"] and len(result["missing_views"]) == 8
+    assert result["saved_path"] == result["sheet_path"] == "nine_view/nine_view_sheet.png"
+    with Image.open(root / result["sheet_path"]) as sheet:
+        assert sheet.size == (93, 96) and sheet.mode == "RGBA" and sheet.getpixel((0, 0))[3] == 70
+    nine = json.loads((root / "split_report.json").read_bytes())["nine_view"]
+    assert Path(nine["center_path"]).is_file() and Path(nine["sheet_path"]) == root / result["sheet_path"]

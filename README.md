@@ -23,7 +23,8 @@ Windows 下可用项目虚拟环境的 `.venv\Scripts\pythonw.exe` 打开 `tools
 密钥和令牌只在本次服务进程中保留，留空沿用，勾选清除后保存可移除。
 预设规划可离线运行。动态规划与「AI 视觉审片」会把素材发送给所选规划后端。NB3、九向图和 A-Pose 仍使用 Gemini。
 
-在「工作室设置」选择 OpenAI 兼容网关，填写地址和可选密钥，点「探测网关模型」可在保存前查看模型列表。选择支持图像输入和结构化输出的模型后保存。使用网关单独规划或审片无需 Gemini 密钥。使用 Vertex AI Express 时，勾选对应开关并填写该通道的 Gemini 密钥。面板配置与 CLI 环境变量分开管理。
+在「工作室设置」选择 OpenAI 兼容网关，填写地址和可选密钥，点「探测网关模型」可在保存前查看模型列表。选择支持图像输入和结构化输出的模型后保存。使用网关单独规划或审片无需 Gemini 密钥。使用 Vertex AI Express 时，勾选对应开关并填写该通道的 Gemini 密钥。面板启动时读取非空的 `WT_PLANNER_*`、`GEMINI_*` 与 `PSD2LIVE_MCP_*` 配置，再用本机保存的偏好覆盖对应默认值。
+保存设置会把规划后端、网关地址、模型、Vertex 开关和 MCP 地址等公开字段写入项目根目录的 `.studio_settings.json`（默认在 `work/panel_projects/`）。同一目录下的项目共享这些偏好。API 密钥与令牌不会写入该文件。若环境变量仍有凭据，重启时会重新读取。
 
 用 Flow 或其他网页工具拆件时，先保存规划，在「分层与重绘」导出提示词包并下载 ZIP。勾选图层可仅导出所选提示词，未勾选则导出全部。上传卡片对应的参考图，用「复制词」取得提示词。将结果拖到对应卡片可直接指定图层，批量导入则按包内的图层 ID 命名。绿幕裁切图通常用自动识别，必要时选「强制绿幕」和「按裁切框还原」。导入会更新清单，可直接执行「精修」生成 `model.psd`。
 
@@ -96,6 +97,15 @@ wt-live2d export-prompt-pack --image work/character.png --plan work/demo/plan.js
 wt-live2d import-layer --image work/character.png --plan work/demo/plan.json --out work/demo --file work/001_hat.png --matte auto --placement auto
 wt-live2d refine --manifest work/demo/manifest.json --out work/demo
 ```
+
+提示词包还包含 8 个头转方向。用 `refs/head_crop.png` 作正面参考，先生成左右、上下，再按提示附上正交参考图生成斜向。在「分层与重绘」把单图拖到方向卡，或按 `nine_l.png`、`nine_ul.png` 等目标文件名批量导入。整张 3×3 图可直接拖到九向预览区。CLI 示例任选一种。
+
+```powershell
+wt-live2d import-nine-view --image work/character.png --plan work/demo/plan.json --out work/demo --file work/nine_ul.png
+wt-live2d import-nine-view --image work/character.png --plan work/demo/plan.json --out work/demo --file work/grid.png --view sheet
+```
+
+每次导入单图都会用已有方向重建 `nine_view/nine_view_sheet.png`，缺图留透明格，正面默认取原画头部裁切。整图导入保留原尺寸，不拆分为方向图。之后再导入单图会覆盖这张拼图。面板建模和 QA 会读取该路径。
 
 ### Gemini 生成
 

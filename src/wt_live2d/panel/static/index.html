@@ -126,7 +126,20 @@
       <div class="row"><search><input type="search" id="layerSearch" aria-label="搜索分层" placeholder="搜索图层"></search>
         <select id="filter" aria-label="按状态筛选"><option value="">全部状态</option><option value="ready">已生成</option><option value="pending">待生成</option><option value="failed">失败</option></select>
         <button type="button" id="redraw">重绘所选图层</button></div>
-      <div id="grid"></div><h2>九向头部参考 · 3 × 3</h2><div id="nine"></div>
+      <div id="grid"></div>
+      <section id="nineFlow">
+        <div class="row">
+          <h2>九向头部参考 · 3 × 3</h2>
+          <button type="button" id="importNineSheet">导入 3×3 拼图</button>
+          <button type="button" id="importNineMany">批量导入方向图</button>
+          <span id="nineRef"></span>
+          <input id="nineFiles" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+        </div>
+        <small>导出提示词包后可取头部参考图。单图拖到方向卡，整张拼图拖到下方预览区。导入单图会按已有方向重新拼图。</small>
+        <p id="nineStatus" role="status"></p>
+        <div id="nineSlots"></div>
+        <div id="nine"></div>
+      </section>
     </div></section>
     <section role="tabpanel" id="refine" hidden="until-found"><div class="pane">
       <div class="row"><h2 id="mae">精修结果</h2><span class="grow"></span><div id="download"></div></div>
@@ -157,7 +170,7 @@
     <div class="row"><h2 id="prefTitle">工作室设置</h2><span class="grow"></span><button type="button" data-close>关闭</button></div>
     <h3>外观与环境</h3>
     <label>外观<select id="theme"><option value="auto">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
-    <p id="env"></p><small>凭据仅保留在服务进程内存中。留空保持原值。</small>
+    <p id="env"></p><small>非密钥偏好会自动保存到本机，API 密钥与令牌仅保留在服务进程内存中。</small>
     <h3>规划与视觉审图后端</h3>
     <label>服务<select name="planner_backend">
       <option value="gemini">Google Gemini</option>
@@ -183,7 +196,7 @@
     <label for="token">MCP 令牌</label><div class="secret"><input type="password" id="token" name="psd2live_token" autocomplete="new-password"><button type="button" aria-pressed="false">显示</button></div>
     <label><input type="checkbox" name="clear_psd2live_token">清除 MCP 令牌</label>
     <div class="row">
-      <button type="submit" class="grow">保存会话设置</button>
+      <button type="submit" class="grow">保存设置</button>
       <button type="button" id="shutdown">停止后台服务</button>
     </div>
   </form>

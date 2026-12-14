@@ -237,7 +237,7 @@ $('config').addEventListener('submit', e => {
   api('/api/config', 'POST', data).then(c => {
     settings(c);
     $('preferences').close();
-    notice('会话设置已更新');
+    notice('设置已保存');
     if (c.psd2live_token_set) probe();
   }).catch(handle);
 });
@@ -288,7 +288,7 @@ function availability() {
   const locked = !current || !!active || uploading;
   for (const id of ['run','drop','choosePsd']) $(id).disabled = locked;
   $('create').disabled = uploading;
-  for (const button of all('#flowBar button, .import-one')) {
+  for (const button of all('#flowBar button, #nineFlow .row button, .import-one')) {
     button.disabled = locked || !state.plan || !state.source;
   }
   $('save').disabled = locked || !state.plan;
@@ -381,7 +381,7 @@ async function projects(preferred) {
 }
 
 async function switchProject(id) {
-  $('flowStatus').textContent = '';
+  $('flowStatus').textContent = $('nineStatus').textContent = '';
   current = $('projects').value = id;
   localStorage.setItem('studio-project', id);
   selected.clear();
@@ -600,36 +600,40 @@ $('exportPack').addEventListener('click', () => flowTask(async () => {
   $('flowStatus').textContent = '已导出 ' + result.items.length + ' 层 · 在网页端上传对应参考图，复制提示词生成图片。';
 }));
 
-function importImages(list, partId) {
+function importImages(list, target, nine = false) {
   const images = Array.from(list);
   if (!images.length) return;
-  if (partId && images.length !== 1) return notice('单个图层请只拖入一张图片', true);
+  if (target && images.length !== 1) return notice('指定位置请只拖入一张图片', true);
   flowTask(async () => {
-    const params = new URLSearchParams({matte: $('importMatte').value, placement: $('importPlacement').value});
-    if (partId) params.set('part_id', partId);
+    const status = $(nine ? 'nineStatus' : 'flowStatus');
+    const route = nine ? 'nine-view/import?' : 'layers/import?';
+    const params = new URLSearchParams(nine ? {view: target || 'auto'} :
+      {matte: $('importMatte').value, placement: $('importPlacement').value});
+    if (!nine && target) params.set('part_id', target);
     const errors = [];
-    let done = 0;
+    let done = 0, progress = '';
     for (const file of images) {
-      $('flowStatus').textContent = '正在导入 ' + (++done) + ' / ' + images.length;
+      status.textContent = '正在导入 ' + (++done) + ' / ' + images.length;
       params.set('filename', file.name);
       try {
-        await api(path('layers/import?') + params, 'POST', file);
+        const result = await api(path(route) + params, 'POST', file);
+        if (nine) progress = result.complete ? ' · 拼图已就绪' : ' · 还缺 ' + result.missing_views.length + ' 个方向';
       } catch (error) { errors.push(file.name + ' · ' + error.message); }
     }
-    const summary = '导入成功 ' + (done - errors.length) + ' · 失败 ' + errors.length;
-    $('flowStatus').textContent = [summary, ...errors].join('\n');
+    const summary = '导入成功 ' + (done - errors.length) + ' · 失败 ' + errors.length + progress;
+    status.textContent = [summary, ...errors].join('\n');
     notice(summary, errors.length > 0);
   });
 }
 
-function chooseLayers(partId) {
-  const picker = $('layerFiles');
+function chooseImage(key, nine = false) {
+  const picker = $(nine ? 'nineFiles' : 'layerFiles');
   picker.value = '';
-  picker.multiple = !partId;
-  picker.onchange = () => importImages(picker.files, partId);
+  picker.multiple = !key;
+  picker.onchange = () => importImages(picker.files, key, nine);
   picker.click();
 }
-function dropLayers(target, partId) {
+function dropImages(target, key, nine = false) {
   target.addEventListener('dragover', e => {
     e.preventDefault();
     if (!active && !uploading) target.classList.add('over');
@@ -640,11 +644,11 @@ function dropLayers(target, partId) {
   target.addEventListener('drop', e => {
     e.preventDefault();
     target.classList.remove('over');
-    importImages(e.dataTransfer.files, partId);
+    importImages(e.dataTransfer.files, key, nine);
   });
 }
-for (const id of ['importMany', 'bulkDrop']) $(id).addEventListener('click', () => chooseLayers());
-dropLayers($('bulkDrop'));
+for (const id of ['importMany', 'bulkDrop']) $(id).addEventListener('click', () => chooseImage());
+dropImages($('bulkDrop'));
 
 function layerList() {
   const zip = state.prompt_pack?.zip_url;
@@ -669,12 +673,12 @@ function layerList() {
     card.append(preview(p.thumbnail_url,p.name,true,p.url),label,node('small',p.id + ' · ' + status));
     if (p.error) card.append(node('p',p.error,'warning'));
     if (p.prompt_chroma && !checkbox.disabled) {
-      dropLayers(card, p.id);
+      dropImages(card, p.id);
       const actions = node('div', null, 'card-actions');
       const copy = node('button', '复制词'), load = node('button', '导入', 'import-one');
       copy.title = p.notes;
       copy.addEventListener('click', () => copyPrompt(p.prompt_chroma).catch(handle));
-      load.addEventListener('click', () => chooseLayers(p.id));
+      load.addEventListener('click', () => chooseImage(p.id));
       load.disabled = !!active || uploading;
       actions.append(copy);
       if (p.ref_url) actions.append(link({url: p.ref_url}, '参考图', false));
@@ -689,7 +693,30 @@ $('layerSearch').addEventListener('input', layerList);
 $('filter').addEventListener('change', layerList);
 
 const fixed = value => value == null ? '—' : value.toFixed(4);
+$('importNineSheet').addEventListener('click', () => chooseImage('sheet', true));
+$('importNineMany').addEventListener('click', () => chooseImage(null, true));
+dropImages($('nine'), 'sheet', true);
+
+function nineSlots() {
+  const items = state.nine_view_prompts || [];
+  const ref = items[0]?.ref_url;
+  $('nineRef').replaceChildren(ref ? link({url: ref}, '下载头部参考图') : '');
+  $('nineSlots').replaceChildren(...items.map(item => {
+    const card = node('figure');
+    const actions = node('div', null, 'card-actions');
+    const copy = node('button', '复制词'), load = node('button', '导入', 'import-one');
+    copy.title = item.notes;
+    copy.addEventListener('click', () => copyPrompt(item.prompt).catch(handle));
+    load.addEventListener('click', () => chooseImage(item.key, true));
+    actions.append(copy, load);
+    const status = item.status === 'ready' ? '已导入' : '待导入';
+    card.append(node('strong', item.label), node('small', status + ' · ' + item.expected_filename), actions);
+    dropImages(card, item.key, true);
+    return card;
+  }));
+}
 function reports() {
+  nineSlots();
   const post = state.postprocess_report, rig = state.rig_report, qa = state.qa_report;
   for (const [id,name,title] of [
     ['nine','nine_view/nine_view_sheet.png','九向参考'],

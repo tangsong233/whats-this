@@ -2,6 +2,7 @@
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path, PureWindowsPath
 from queue import Queue
 import re
@@ -21,7 +22,9 @@ from ..schema.rig import RigConfig
 from ..schema.split import SplitPlan
 from ..splitters.gemini_client import GoogleGenAIAdapter, OpenAICompatPlannerAdapter, _gateway_root
 from ..splitters.base import write_json
-from ..splitters.prompt_pack import build_prompt_entries, export_prompt_pack, import_layer_image
+from ..splitters.prompt_pack import (
+    build_nine_view_entries, build_prompt_entries, export_prompt_pack, import_layer_image, import_nine_view_image,
+)
 from ..splitters.nb3_splitter import plan_with_gemini
 
 
@@ -166,10 +169,33 @@ class SessionClient:
 
 
 class PanelState:
-    def __init__(self, projects_root, *, gemini_factory=None, mcp_client_factory=None, planner_factory=None):
-        self.root = Path(projects_root).resolve()
+    def __init__(self, projects_root, *, gemini_factory=None, mcp_client_factory=None, planner_factory=None,
+                 load_env: bool = True):
+        self.root = Path(projects_root).absolute()
+        if self.root.is_symlink() or self.root.is_junction():
+            raise ValueError("项目根目录不能是链接")
+        self.root = self.root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.config = PanelRuntimeConfig()
+        if load_env:
+            env = {
+                "planner_api_key": "WT_PLANNER_API_KEY", "gemini_api_key": "GEMINI_API_KEY",
+                "psd2live_token": "PSD2LIVE_MCP_TOKEN", "planner_backend": "WT_PLANNER_BACKEND",
+                "planner_base_url": "WT_PLANNER_BASE_URL", "planner_model": "WT_PLANNER_MODEL",
+                "gemini_vertexai": "GEMINI_VERTEXAI", "gemini_planner_model": "GEMINI_PLANNER_MODEL",
+                "gemini_image_model": "GEMINI_IMAGE_MODEL", "psd2live_endpoint": "PSD2LIVE_MCP_ENDPOINT",
+            }
+            for key, name in env.items():
+                value = os.getenv(name, "").strip()
+                if value:
+                    self._initial_value(key, value.lower() in ("1", "true", "yes") if key == "gemini_vertexai" else value)
+        try:
+            prefs = json.loads(self._settings_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            prefs = {}
+        if isinstance(prefs, dict):
+            for key in self.config.model_dump().keys() & prefs.keys():
+                self._initial_value(key, prefs[key])
         self.planner_factory = planner_factory
         self.gemini_factory = gemini_factory
         self.mcp_client_factory = mcp_client_factory
@@ -178,6 +204,18 @@ class PanelState:
         self.active = None
         self.listeners = set()
         self.stopping = False
+
+    def _settings_path(self):
+        path = self.root / ".studio_settings.json"
+        if any(p.is_symlink() or p.is_junction() for p in (self.root, path)):
+            raise PermissionError("设置路径不能是链接")
+        return path
+
+    def _initial_value(self, key, value):
+        try:
+            self.config = self._candidate({key: value})
+        except ValueError:
+            return  # Keep the previous valid value for this field.
 
     def _candidate(self, updates):
         data = {k: getattr(self.config, k) for k in PanelRuntimeConfig.model_fields}
@@ -196,14 +234,21 @@ class PanelState:
             elif isinstance(value, str):
                 updates[key] = value.strip()
         cfg = PanelRuntimeConfig.model_validate(data | updates)
+        configs = (self.config, cfg)
+        prefixes = {v for c in configs for k, v in c.public().items() if k.endswith("_prefix") and v}
         for value in cfg.model_dump().values():
-            if isinstance(value, str) and any(c.redact(value) != value for c in (self.config, cfg)):
+            if not isinstance(value, str):
+                continue
+            if (any(c.redact(value) != value for c in configs)
+                    or any(p in value or p[:-3] == value.strip() for p in prefixes)):
                 raise ValueError("请勿在公开配置中填写密钥")
         return cfg
 
     def configure(self, updates):
         with self.lock:
-            self.config = self._candidate(updates)
+            config = self._candidate(updates)
+            write_json(self._settings_path(), config.model_dump())
+            self.config = config
             return self.config.public()
 
     def probe_planner(self, overrides=None) -> dict:
@@ -301,6 +346,15 @@ class PanelState:
             url = self._url(root, data["layer_path"])
             return dict(data, url=url, thumbnail_url=url + "&thumb=1")
 
+    def import_nine_view(self, root, image_bytes, *, view_key="auto", filename=None) -> dict:
+        with self.lock:
+            source, plan = self._pack_inputs(root)
+            if any(v is not None and not isinstance(v, str) for v in (view_key, filename)):
+                raise ValueError("方向和文件名必须为字符串")
+            data = import_nine_view_image(image_bytes, source, plan, root, view_key=view_key, filename=filename)
+            return dict(data, sheet_url=self._url(root, data["sheet_path"]),
+                        saved_url=self._url(root, data["saved_path"]))
+
     def snapshot(self, root):
         name = root.name
         result = dict(project_id=name, source=None, jobs=self.records(name)[:20])
@@ -335,12 +389,20 @@ class PanelState:
         parts = (result["plan"] or {}).get("layers_front_to_back", [])
         external = (result["split_report"] or {}).get("backend") == "seethrough"
         prompts = {}
+        source = result["source"]
+        if result["plan"] and source:
+            plan = SplitPlan.model_validate(result["plan"])
+            entries = build_nine_view_entries(plan, source["width"], source["height"])
+            ref_url = files.get("prompt_pack/refs/head_crop.png", {}).get("url")
+            for entry in entries:
+                url = files.get(f"nine_view/{entry['key']}.png", {}).get("url")
+                entry.update(status="ready" if url else "pending", url=url, ref_url=ref_url)
+            result["nine_view_prompts"] = entries
         if external:
             parts = (result["manifest"] or {}).get("layers", [])
-        elif parts and result["source"]:
-            source = result["source"]
+        elif parts and source:
             entries = build_prompt_entries(
-                SplitPlan.model_validate(result["plan"]), source["width"], source["height"],
+                plan, source["width"], source["height"],
                 rear_hair_ref_available="prompt_pack/refs/rear_hair_ref.png" in files)
             for entry in entries:
                 meta = {k: entry[k] for k in ("crop_source", "blend_mode", "prompt_chroma", "notes", "ref_key")}

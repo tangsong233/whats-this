@@ -265,7 +265,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(state.snapshot(root))
         if method == "POST" and resource in ("source", "psd"):
             return self.upload(root, resource)
-        if method == "POST" and resource in ("prompt-pack", "layers/import"):
+        if method == "POST" and resource in ("prompt-pack", "layers/import", "nine-view/import"):
             if resource == "prompt-pack":
                 data = self.obj(optional=True)
                 if data.keys() - {"layer_ids"}:
@@ -273,6 +273,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(state.export_pack(root, layer_ids=data.get("layer_ids")))
             raw, data = self.image_body(url.query)
             try:
+                if resource == "nine-view/import":
+                    return self.respond(state.import_nine_view(root, raw, view_key=data.get("view", "auto"),
+                                                               filename=data.get("filename")))
                 result = state.import_layer(root, raw, part_id=data.get("part_id"), filename=data.get("filename"),
                                             matte_mode=data.get("matte", "auto"), placement=data.get("placement", "auto"))
             except ValidationError:

@@ -37,13 +37,17 @@ def _generation(args):
     planner = planner_model_from_env(PLANNER_MODEL)
     model = os.getenv("GEMINI_IMAGE_MODEL") or IMAGE_MODEL
     root = Path(args.out)
-    if args.command in ("export-prompt-pack", "import-layer"):
-        from .splitters.prompt_pack import export_prompt_pack, import_layer_image
+    if args.command in ("export-prompt-pack", "import-layer", "import-nine-view"):
+        from .splitters.prompt_pack import export_prompt_pack, import_layer_image, import_nine_view_image
 
         plan = SplitPlan.model_validate_json(Path(args.plan).read_bytes())
         if args.command == "export-prompt-pack":
             result = export_prompt_pack(args.image, plan, root,
                                         layer_ids=_csv(args.layers) if args.layers is not None else None)
+        elif args.command == "import-nine-view":
+            path = Path(args.file)
+            result = import_nine_view_image(path.read_bytes(), args.image, plan, root,
+                                            view_key=args.view, filename=path.name)
         else:
             path = Path(args.file)
             result = import_layer_image(path.read_bytes(), args.image, plan, root, filename=path.name,
@@ -105,16 +109,19 @@ def main(argv=None):
     run = commands.add_parser("run", help="plan, split, refine and export")
     pack = commands.add_parser("export-prompt-pack", help="export references and browser prompts")
     layer = commands.add_parser("import-layer", help="matte and place a generated layer")
+    nine = commands.add_parser("import-nine-view", help="import a head direction or a 3x3 sheet")
+    nine.add_argument("--view", default="auto", choices=("auto", "sheet", "c", "l", "r", "u", "d", "ul", "ur", "dl", "dr"))
+    nine.add_argument("--file", required=True)
     pack.add_argument("--layers")
     layer.add_argument("--file", required=True)
     layer.add_argument("--part-id")
     layer.add_argument("--matte", choices=("auto", "alpha", "chroma", "raw"), default="auto")
     layer.add_argument("--placement", choices=("auto", "crop", "canvas"), default="auto")
-    for command in (pack, layer):
+    for command in (pack, layer, nine):
         command.add_argument("--plan", required=True)
-    for command in (refine, plan, split, run, pack, layer):
+    for command in (refine, plan, split, run, pack, layer, nine):
         command.add_argument("--out", required=True)
-    for command in (plan, split, run, pack, layer):
+    for command in (plan, split, run, pack, layer, nine):
         command.add_argument("--image", required=True)
     for command in (plan, run):
         command.add_argument("--mode", choices=("preset", "dynamic"), default="preset")
@@ -214,7 +221,7 @@ def main(argv=None):
                                    nine_view_sheet_path=args.nine_view_sheet)
             print(report.model_dump_json(indent=2))
             return int(any(export.errors for export in report.exports))
-        if args.command in ("plan", "split", "run", "export-prompt-pack", "import-layer"):
+        if args.command in ("plan", "split", "run", "export-prompt-pack", "import-layer", "import-nine-view"):
             return _generation(args)
         if args.command == "validate-manifest":
             manifest = read_manifest(args.manifest)

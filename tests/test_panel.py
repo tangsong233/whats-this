@@ -25,6 +25,14 @@ from wt_live2d.panel.jobs import PanelState, PanelRuntimeConfig, SessionClient, 
 from wt_live2d.panel.server import create_panel_server
 
 
+@pytest.fixture(autouse=True)
+def isolate_panel_env(monkeypatch):
+    for name in ("WT_PLANNER_BACKEND", "WT_PLANNER_BASE_URL", "WT_PLANNER_API_KEY", "WT_PLANNER_MODEL",
+                 "GEMINI_API_KEY", "GEMINI_VERTEXAI", "GEMINI_PLANNER_MODEL", "GEMINI_IMAGE_MODEL",
+                 "PSD2LIVE_MCP_ENDPOINT", "PSD2LIVE_MCP_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+
+
 @contextmanager
 def studio(workspace, adapter, *, state=None):
     state = state or PanelState(workspace / "projects", gemini_factory=lambda cfg: adapter)
@@ -234,6 +242,7 @@ def test_studio_shell(panel):
     Elements().feed(panel.get("/").text)
     assert {"shutdown", "probePlanner", "plannerProbeStatus", "plannerModels", "compatPlanner",
             "flowBar", "exportPack", "packZip", "bulkDrop", "importMany", "importMatte", "importPlacement"} <= set(ids)
+    assert {"nineFlow", "nineSlots", "nineFiles", "importNineSheet", "importNineMany", "nineStatus", "nine"} <= set(ids)
     html = panel.get("/").text
     for name in ("gemini_vertexai", "planner_backend", "planner_base_url", "planner_api_key",
                  "clear_planner_key", "planner_model"):
@@ -265,7 +274,9 @@ def test_config(panel, workspace):
         assert blank.json()[key + "_prefix"] == value[:6] + "..."
         for response in (saved, blank, panel.get("/api/config"), panel.get("/api/health")):
             assert value not in response.text
-    assert not list((workspace / "projects").iterdir())
+    settings = workspace / "projects/.studio_settings.json"
+    assert list(settings.parent.iterdir()) == [settings]
+    assert json.loads(settings.read_bytes()) == PanelRuntimeConfig().model_dump()
     cleared = panel.post("/api/config", json=dict(clear_gemini_key=True, clear_psd2live_token=True)).json()
     assert not cleared["gemini_api_key_set"] and not cleared["psd2live_token_set"]
     assert not panel.post("/api/probe/psd2live").json()["ok"]
@@ -625,12 +636,13 @@ def test_flow_guards(workspace, monkeypatch):
     with studio(workspace, None, state=state) as api:
         create(api)
         layer = PROJECT + "/layers/import"
-        for route in ("/api/probe/planner", PROJECT + "/prompt-pack", layer):
+        for route in ("/api/probe/planner", PROJECT + "/prompt-pack", layer, PROJECT + "/nine-view/import"):
             request = api.build_request("POST", route)
             del request.headers["X-WT-Panel"]
             assert api.send(request).status_code == 403
             assert api.post(route, headers={"Origin": "https://example.invalid"}).status_code == 403
         state.active = object()
+        assert api.post(PROJECT + "/nine-view/import", json={"base64": "eA=="}).status_code == 409
         assert api.post(PROJECT + "/prompt-pack").status_code == 409
         assert api.post(layer, content=b"x", headers={"Content-Type": "image/png"}).status_code == 409
         state.active = None
@@ -664,6 +676,8 @@ def test_flow_rejects_links(workspace, monkeypatch, kind):
     with pytest.raises(ValueError, match="含链接"):
         state.import_layer(root, b"invalid")
     with pytest.raises(ValueError, match="含链接"):
+        state.import_nine_view(root, b"invalid")
+    with pytest.raises(ValueError, match="含链接"):
         state.export_pack(root)
 
 
@@ -686,3 +700,87 @@ def test_probe_adapter_options(workspace, monkeypatch):
     assert state.probe_planner({"clear_planner_key": True})["models"] == ["local-model"]
     assert events == [("http://127.0.0.1:3425/v1", None, dict(max_retries=0, timeout_seconds=5.0)), "closed"]
     assert state.config.public()["planner_api_key_set"]
+
+
+def test_settings_restart(workspace):
+    state = PanelState(workspace)
+    secrets = {key: uuid4().hex for key in ("planner_api_key", "gemini_api_key", "psd2live_token")}
+    prefs = dict(planner_backend="openai_compat", planner_base_url="https://example.invalid/v1",
+                 planner_model="custom", gemini_vertexai=True, psd2live_endpoint="http://localhost:9999/mcp")
+    public = state.configure(prefs | secrets)
+    with pytest.raises(ValueError):
+        state.configure(dict(planner_model=public["planner_api_key_prefix"]))
+    path = workspace / ".studio_settings.json"
+    raw = path.read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf") and b"\r" not in raw
+    assert json.loads(raw) == PanelRuntimeConfig(**prefs).model_dump()
+    assert all(secret[:6].encode() not in raw for secret in secrets.values())
+    assert state.projects() == []
+    assert PanelState(workspace).config == PanelRuntimeConfig(**prefs)
+    path.write_bytes(json.dumps(prefs | secrets | {"extra": 1}).encode())
+    assert PanelState(workspace).config == PanelRuntimeConfig(**prefs)
+    path.write_bytes(b"{")
+    assert PanelState(workspace).config == PanelRuntimeConfig()
+
+
+def test_panel_env(workspace, monkeypatch):
+    for key, value in dict(WT_PLANNER_BACKEND="openai_compat", WT_PLANNER_BASE_URL="http://localhost:3333/v1",
+                           WT_PLANNER_MODEL="model", GEMINI_VERTEXAI="YES", GEMINI_PLANNER_MODEL="planner",
+                           GEMINI_IMAGE_MODEL="image", PSD2LIVE_MCP_ENDPOINT="http://localhost:9999/mcp",
+                           WT_PLANNER_API_KEY="gateway-key", GEMINI_API_KEY="gem-key", PSD2LIVE_MCP_TOKEN="mcp-token").items():
+        monkeypatch.setenv(key, value)
+    assert PanelState(workspace, load_env=False).config == PanelRuntimeConfig()
+    cfg = PanelState(workspace).config
+    assert cfg == PanelRuntimeConfig(planner_backend="openai_compat", planner_base_url="http://localhost:3333/v1",
+                                     planner_model="model", gemini_vertexai=True, gemini_planner_model="planner",
+                                     gemini_image_model="image", psd2live_endpoint="http://localhost:9999/mcp",
+                                     planner_api_key="gateway-key", gemini_api_key="gem-key", psd2live_token="mcp-token")
+    (workspace / ".studio_settings.json").write_bytes(
+        b'{"planner_model":"saved","gemini_api_key":"fake","planner_backend":"bad","clear_planner_key":true}')
+    monkeypatch.setenv("PSD2LIVE_MCP_ENDPOINT", "bad")
+    assert PanelState(workspace).config == cfg.model_copy(update=dict(
+        planner_model="saved", psd2live_endpoint=PanelRuntimeConfig().psd2live_endpoint))
+
+
+@pytest.mark.parametrize("kind", ["is_symlink", "is_junction"])
+def test_settings_links(workspace, monkeypatch, kind):
+    path = workspace / ".studio_settings.json"
+    path.write_bytes(b'{"planner_model":"unsafe"}')
+    original = getattr(Path, kind)
+    monkeypatch.setattr(Path, kind, lambda p: p == path or original(p))
+    state = PanelState(workspace)
+    assert state.config == PanelRuntimeConfig()
+    with pytest.raises(PermissionError):
+        state.configure(dict(planner_model="changed"))
+    assert state.config == PanelRuntimeConfig() and path.read_bytes() == b'{"planner_model":"unsafe"}'
+
+
+def test_panel_nine_import(panel, workspace):
+    from zlib import crc32
+
+    create(panel)
+    upload(panel, pose(workspace))
+    run(panel, "plan")
+    route = PROJECT + "/nine-view/import"
+    prompts = panel.get(PROJECT + "/state").json()["nine_view_prompts"]
+    assert len(prompts) == 8 and all(i["status"] == "pending" and not i["ref_url"] for i in prompts)
+    assert len(panel.post(PROJECT + "/prompt-pack").json()["nine_view"]["items"]) == 8
+    buf = BytesIO()
+    Image.new("RGB", (96, 96), "blue").save(buf, "PNG")
+    raw = buf.getvalue()
+    encoded = base64.b64encode(raw).decode()
+    for bad in (dict(view="bad"), dict(view=[]), dict(filename=42), dict(filename="l_r.png")):
+        assert panel.post(route, json=dict(bad, base64=encoded)).status_code == 400
+    headers = {"Content-Type": "image/png"}
+    big = bytearray(raw)
+    big[16:24] = (8001).to_bytes(4, "big") + (8000).to_bytes(4, "big")
+    big[29:33] = crc32(big[12:29]).to_bytes(4, "big")
+    assert panel.post(route + "?view=l", content=bytes(big), headers=headers).status_code == 413
+    one = panel.post(route + "?filename=nine_l.png", content=raw, headers=headers).raise_for_status().json()
+    assert one["completed_views"] == ["c", "l"] and not one["complete"]
+    assert Image.open(BytesIO(panel.get(one["sheet_url"]).content)).size == (1536, 1536)
+    item = panel.get(PROJECT + "/state").json()["nine_view_prompts"][0]
+    assert item["status"] == "ready" and item["url"] == one["saved_url"] and item["ref_url"]
+    sheet = panel.post(route, json=dict(view="sheet", base64=encoded)).raise_for_status().json()
+    assert sheet["complete"] and sheet["sheet_url"] == sheet["saved_url"]
+    assert Image.open(BytesIO(panel.get(sheet["sheet_url"]).content)).size == (96, 96)

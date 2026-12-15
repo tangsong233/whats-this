@@ -5,6 +5,8 @@ import sys
 from zipfile import ZipFile
 
 from PIL import Image, ImageDraw
+from psd_tools import PSDImage
+from psd_tools.constants import BlendMode
 import pytest
 
 from wt_live2d.cli import main
@@ -14,7 +16,7 @@ from wt_live2d.splitters.grid_pack import (
 )
 from wt_live2d.splitters.nb3_splitter import build_preset_plan
 from wt_live2d.splitters.prompt_pack import import_layer_image
-from wt_live2d.splitters.seethrough_adapter import run_seethrough_split, unpack_seethrough_psd
+from wt_live2d.splitters.seethrough_adapter import _role, run_seethrough_split, unpack_seethrough_psd
 
 
 @pytest.fixture
@@ -207,12 +209,114 @@ def test_cli_and_upstream(project, scene, monkeypatch):
     monkeypatch.delenv("SEETHROUGH_ARGS", raising=False)
     script.write_bytes(b"""import sys, shutil, pathlib, os
 assert sys.argv[1] == '--srcp' and sys.argv[3] == '--save_dir'
-assert sys.argv[5:] == ['--save_to_psd','--tblr_split','--group_offload','--disable_progressbar']
+assert sys.argv[5:] == ['--resolution','1024','--save_to_psd','--tblr_split',
+                        '--group_offload','--disable_progressbar']
 assert pathlib.Path(os.environ['HF_HOME']) == pathlib.Path.cwd() / '.hf_cache'
 shutil.copyfile('model.psd', pathlib.Path(sys.argv[4]) / 'demo.psd')
+(pathlib.Path(sys.argv[4]) / 'demo_depth.psd').write_bytes(b'depth')
 """)
     report = run_seethrough_split(source, plan, root, python_exe=sys.executable, repo_dir=source.parent)
     assert report.backend == "hybrid"
+    assert (root / "seethrough_raw.psd").read_bytes() == psd.read_bytes()
+    assert not list(root.glob(".wt-*"))
+
+
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_upstream_rejects_invalid_output(project, monkeypatch, count):
+    source, plan, root = project
+    PSDImage.new("RGB", (12, 20)).save(source.with_suffix(".psd"))
+    script = source.parent / "inference/scripts/inference_psd.py"
+    script.parent.mkdir(parents=True)
+    script.write_bytes(b"""import pathlib, shutil, sys
+# --srcp --save_dir
+assert len(sys.argv) == 3
+out = pathlib.Path(sys.argv[1])
+(out / 'demo_depth.psd').touch()
+for i in range(int(sys.argv[2])):
+    shutil.copyfile('ref.psd', out / f'{i}.psd')
+""")
+    monkeypatch.setenv("SEETHROUGH_ARGS", '["{out_dir}", "0"]')
+    args = ["{out_dir}", str(count)] if count else None
+    if count == 1:
+        error = pytest.raises(ValueError, match="dimensions differ")
+    else:
+        error = pytest.raises(RuntimeError, match=rf"found {count}.*Check SEETHROUGH_ARGS")
+    with error:
+        run_seethrough_split(source, plan, root, python_exe=sys.executable,
+                             repo_dir=source.parent, extra_args=args)
+    assert not (root / "seethrough_raw.psd").exists()
+    assert not list(root.glob(".wt-*"))
+
+
+@pytest.mark.parametrize("size,side,position,extent", [
+    ((96, 128), 64, (10, 40), (18, 14)),
+    ((128, 95), 128, (13, 4), (9, 7)),
+    ((100, 105), 100, (13, 21), (9, 7)),  # Exactly 5% uses proportional rescaling.
+])
+def test_square_canvas(project, size, side, position, extent):
+    source, plan, root = project
+    Image.new("RGB", size, "white").save(source)
+    path = source.with_suffix(".psd")
+    psd = PSDImage.new("RGB", (side, side))
+    for name in ("irides-l", "eyewear"):
+        psd.create_pixel_layer(Image.new("RGBA", (9, 7), "red"), name=name, left=13, top=20)
+    psd.save(path)
+    with pytest.raises(ValueError, match="dimensions differ"):
+        unpack_seethrough_psd(path, source, root, allow_proportional_rescale=False)
+    report = unpack_seethrough_psd(path, source, root, plan)
+    manifest = read_manifest(report.manifest_path)
+    assert (manifest.canvas_width, manifest.canvas_height) == size
+    assert len(manifest.layers) == 2
+    for layer in manifest.layers:
+        assert (layer.left, layer.top) == position
+        with Image.open(root / layer.image_path) as pixels:
+            assert pixels.size == extent
+    if size == (96, 128):
+        assert import_layer_image(sprite(), source, plan, root, part_id="009_brow_l")["hybrid_merged"]
+        layers = read_manifest(report.manifest_path).layers
+        assert {s.id: s.role for s in layers} == {"009_brow_l": "eye", "eyewear": "accessory"}
+        run_refine_pipeline(report.manifest_path, root)
+        assert PSDImage.open(root / "model.psd").size == size
+
+
+@pytest.mark.parametrize("role,names", [
+    ("accessory", "eyewear headwear earwear neckwear objects"),
+    ("eye", "iris irides irides-l irides-r eyewhite-l eyewhite-r eyelash-l eyelash-r "
+            "eyebrow-l eyebrow-r eyer eyel browr browl eyes"),
+    ("hair_front", "hairf front_hair"),
+    ("hair_back", "hairb back_hair"),
+    ("mouth", "mouth lip"),
+    ("face", "face"),
+    ("body", "body torso neck topwear bottomwear legwear footwear handwear handwear-l"),
+])
+def test_upstream_roles(role, names):
+    for token in names.split():
+        name = token.replace("_", " ")
+        assert _role(name) == role, name
+
+
+@pytest.mark.parametrize("kind", ["empty", "mixed", "missing_pixels", "unsupported_mode"])
+def test_upstream_pixel_layers(project, monkeypatch, kind):
+    source, plan, root = project
+    with Image.open(source) as image:
+        psd = PSDImage.new("RGB", image.size)
+    pixels = Image.new("RGBA", (4, 4), "blue")
+    layer = psd.create_pixel_layer(pixels, name="test")
+    if kind == "unsupported_mode":
+        layer.blend_mode = BlendMode.DARKEN
+    else:
+        monkeypatch.setattr(layer, "topil", lambda: None)
+        if kind in ("empty", "mixed"):
+            monkeypatch.setattr(type(layer), "width", property(lambda s: 0 if s is layer else 4))
+            monkeypatch.setattr(type(layer), "height", property(lambda s: 0 if s is layer else 4))
+    monkeypatch.setattr(PSDImage, "open", lambda path: psd)
+    if kind == "mixed":
+        psd.create_pixel_layer(pixels, name="face")
+        assert unpack_seethrough_psd("test.psd", source, root, plan).generated_layers == ["face"]
+    else:
+        message = "no valid pixel layers" if kind == "empty" else "Unsupported PSD layer: test"
+        with pytest.raises(RuntimeError, match=message):
+            unpack_seethrough_psd("test.psd", source, root, plan)
 
 
 def test_full_body_edges_and_report(project):

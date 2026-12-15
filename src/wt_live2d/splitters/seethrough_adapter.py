@@ -16,15 +16,18 @@ from .base import write_json
 
 def _role(name):
     tokens = re.split(r"[^a-z]+", name.lower())
+    if {"eyewear", "headwear", "earwear", "neckwear", "objects"}.intersection(tokens):
+        return "accessory"
     normalized = "_" + "_".join(tokens) + "_"
     for role in sorted(get_args(LayerRole), key=len, reverse=True):
         if role not in ("base", "other") and f"_{role}_" in normalized:
             return role
     for pattern, role in (
-        ("eye|iris|pupil|brow|lash|目|眼", "eye"), ("mouth|lip|口", "mouth"),
-        ("bang|front.hair|前髪|前发|刘海", "hair_front"),
-        ("back.hair|rear.hair|後ろ髪|後髪|后发", "hair_back"),
-        ("face|顔|脸", "face"), ("body|torso|体", "body"),
+        ("eye|iris|irid|pupil|brow|lash|目|眼", "eye"), ("mouth|lip|口", "mouth"),
+        ("bang|front.hair|hairf|前髪|前发|刘海", "hair_front"),
+        ("back.hair|rear.hair|hairb|後ろ髪|後髪|后发", "hair_back"),
+        ("face|顔|脸", "face"),
+        ("body|torso|neck|topwear|bottomwear|legwear|footwear|handwear|体", "body"),
     ):
         if re.search(pattern, name, re.I):
             return role
@@ -38,10 +41,21 @@ def _unpack(psd_path, image_path, root, plan, allow_proportional_rescale):
     psd = PSDImage.open(psd_path)
     with Image.open(image_path) as source:
         w, h = source.size
-        sx, sy = w / psd.width, h / psd.height
-        if psd.size != source.size and (
-                not allow_proportional_rescale or abs(psd.width * h - psd.height * w) * 20 > psd.height * w):
-            raise ValueError("See-through PSD and reference dimensions differ")
+    pw, ph = psd.size
+    ox = oy = 0
+    if (pw, ph) == (w, h):
+        sx = sy = 1.0
+    elif not allow_proportional_rescale:
+        raise ValueError("See-through PSD and reference dimensions differ")
+    elif abs(pw * h - ph * w) * 20 <= ph * w:
+        sx, sy = w / pw, h / ph
+    elif pw == ph:
+        # Undo center_square_pad_resize in the original padded canvas coordinates.
+        sz = max(w, h)
+        sx = sy = sz / pw
+        ox, oy = (sz - w) // 2, (sz - h) // 2
+    else:
+        raise ValueError("See-through PSD and reference dimensions differ")
     modes = {BlendMode.NORMAL: "normal", BlendMode.MULTIPLY: "multiply",
              BlendMode.LINEAR_DODGE: "linear_dodge", BlendMode.SCREEN: "screen",
              BlendMode.OVERLAY: "overlay"}
@@ -57,6 +71,8 @@ def _unpack(psd_path, image_path, root, plan, allow_proportional_rescale):
                 visit(layer, prefix + name.replace("/", "_") + "/", alpha)
                 continue
             pixels = layer.topil()
+            if pixels is None and layer.width == layer.height == 0:
+                continue
             if pixels is None or layer.blend_mode not in modes:
                 raise RuntimeError(f"Unsupported PSD layer: {name}")
             key = stem = re.sub(r"[^\w-]", "_", name)
@@ -66,18 +82,20 @@ def _unpack(psd_path, image_path, root, plan, allow_proportional_rescale):
                 key = f"{stem}_{suffix}"
             filename = f"seethrough_layers/{len(layers):04d}.png"
             pixels = pixels.convert("RGBA")
-            if psd.size != (w, h):
+            if sx != 1.0 or sy != 1.0:
                 size = (max(1, round(pixels.width * sx)), max(1, round(pixels.height * sy)))
                 pixels = pixels.resize(size, Image.Resampling.LANCZOS)
             pixels.save(root / filename)
             layers.append(LayerSpec(
                 id=key, name=name, group=prefix.rstrip("/") or None,
-                image_path=filename, left=round(layer.left * sx), top=round(layer.top * sy),
+                image_path=filename, left=round(layer.left * sx) - ox, top=round(layer.top * sy) - oy,
                 z_index=len(layers), opacity=alpha, visible=layer.is_visible(),
                 blend_mode=modes[layer.blend_mode], role=roles.get(key, _role(name)),
             ))
 
     visit(psd)
+    if not layers:
+        raise RuntimeError("See-through PSD contains no valid pixel layers")
     return LayerManifest(canvas_width=w, canvas_height=h,
                          reference_image=str(Path(image_path).resolve()), layers=layers)
 
@@ -142,8 +160,8 @@ def run_seethrough_split(image_path, plan, work_dir, *, python_exe=None, repo_di
         if args is None:
             code = script.read_text(encoding="utf-8")
             if "--srcp" in code and "--save_dir" in code:
-                args = ["--srcp", "{input}", "--save_dir", "{out_dir}", "--save_to_psd",
-                        "--tblr_split", "--group_offload", "--disable_progressbar"]
+                args = ["--srcp", "{input}", "--save_dir", "{out_dir}", "--resolution", "1024",
+                        "--save_to_psd", "--tblr_split", "--group_offload", "--disable_progressbar"]
             else:
                 args = ["--input", "{input}", "--output", "{output}"]
         env = os.environ.copy()
@@ -158,10 +176,13 @@ def run_seethrough_split(image_path, plan, work_dir, *, python_exe=None, repo_di
                            cwd=repo, check=True, env=env)
         except subprocess.CalledProcessError as exc:
             raise RuntimeError(f"See-through exited with code {exc.returncode}") from exc
-        results = list(tmp.rglob("*.psd"))
+        results = [p for p in tmp.rglob("*.psd") if p.is_file() and not p.stem.endswith("_depth")]
         if len(results) != 1:
-            raise RuntimeError("See-through must produce one PSD. Check SEETHROUGH_ARGS")
-        return unpack_seethrough_psd(results[0], image_path, root, plan)
+            raise RuntimeError(f"See-through must produce one color PSD, found {len(results)}. "
+                               "Check SEETHROUGH_ARGS")
+        report = unpack_seethrough_psd(results[0], image_path, root, plan)
+        results[0].replace(root / "seethrough_raw.psd")
+        return report
 
 
 def merge_hybrid_layers(base_manifest_path, override_manifest_path, out_dir, *, project_only=False) -> Path:

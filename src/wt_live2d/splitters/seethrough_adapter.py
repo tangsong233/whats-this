@@ -31,20 +31,23 @@ def _role(name):
     return "base" if "base" in tokens else "other"
 
 
-def _unpack(psd_path, image_path, root, plan):
+def _unpack(psd_path, image_path, root, plan, allow_proportional_rescale):
     from psd_tools import PSDImage
     from psd_tools.constants import BlendMode
 
     psd = PSDImage.open(psd_path)
     with Image.open(image_path) as source:
-        if psd.size != source.size:
+        w, h = source.size
+        sx, sy = w / psd.width, h / psd.height
+        if psd.size != source.size and (
+                not allow_proportional_rescale or abs(psd.width * h - psd.height * w) * 20 > psd.height * w):
             raise ValueError("See-through PSD and reference dimensions differ")
     modes = {BlendMode.NORMAL: "normal", BlendMode.MULTIPLY: "multiply",
              BlendMode.LINEAR_DODGE: "linear_dodge", BlendMode.SCREEN: "screen",
              BlendMode.OVERLAY: "overlay"}
     layers = []
-    roles = {part.id: part.role for part in plan.layers_front_to_back}
-    (root / "layers").mkdir(parents=True, exist_ok=True)
+    roles = {part.id: part.role for part in plan.layers_front_to_back} if plan else {}
+    (root / "seethrough_layers").mkdir(parents=True, exist_ok=True)
 
     def visit(group, prefix="", opacity=1.0):
         for layer in group:
@@ -61,60 +64,119 @@ def _unpack(psd_path, image_path, root, plan):
             while any(s.id == key for s in layers):
                 suffix += 1
                 key = f"{stem}_{suffix}"
-            filename = f"layers/{len(layers):04d}.png"
-            pixels.convert("RGBA").save(root / filename)
+            filename = f"seethrough_layers/{len(layers):04d}.png"
+            pixels = pixels.convert("RGBA")
+            if psd.size != (w, h):
+                size = (max(1, round(pixels.width * sx)), max(1, round(pixels.height * sy)))
+                pixels = pixels.resize(size, Image.Resampling.LANCZOS)
+            pixels.save(root / filename)
             layers.append(LayerSpec(
                 id=key, name=name, group=prefix.rstrip("/") or None,
-                image_path=filename, left=layer.left, top=layer.top,
+                image_path=filename, left=round(layer.left * sx), top=round(layer.top * sy),
                 z_index=len(layers), opacity=alpha, visible=layer.is_visible(),
                 blend_mode=modes[layer.blend_mode], role=roles.get(key, _role(name)),
             ))
 
     visit(psd)
-    return LayerManifest(canvas_width=psd.width, canvas_height=psd.height,
+    return LayerManifest(canvas_width=w, canvas_height=h,
                          reference_image=str(Path(image_path).resolve()), layers=layers)
 
 
-def run_seethrough_split(image_path, plan, work_dir) -> SplitRunReport:
-    python = Path(os.getenv("SEETHROUGH_PYTHON", ""))
-    repo = Path(os.getenv("SEETHROUGH_REPO", ""))
+def _fine_files(root, plan):
+    return {p.id: f"layers/{p.id}.png" for p in plan.layers_front_to_back
+            if (root / "layers" / f"{p.id}.png").is_file()}
+
+
+def _write_fine_manifest(root, plan, image_path, w, h, files):
+    fine = plan.to_layer_manifest(w, h, Path(image_path).resolve(), files)
+    base = root / "seethrough_manifest.json"
+    if base.is_file():
+        path = root / "fine_manifest.json"
+        write_json(path, fine.model_dump())
+        merge_hybrid_layers(base, path, root, project_only=True)
+        return True
+    write_json(root / "manifest.json", fine.model_dump())
+    return False
+
+
+def unpack_seethrough_psd(psd_path, source_image_path, work_dir, plan=None, *,
+                           allow_proportional_rescale=True) -> SplitRunReport:
+    root = Path(work_dir).resolve()
+    base = _unpack(psd_path, source_image_path, root, plan, allow_proportional_rescale)
+    write_json(root / "seethrough_manifest.json", base.model_dump())
+    files = {}
+    if plan is not None:
+        write_json(root / "plan.json", plan.model_dump())
+        files = _fine_files(root, plan)
+    path = root / "manifest.json"
+    if files:
+        _write_fine_manifest(root, plan, source_image_path, base.canvas_width, base.canvas_height, files)
+        manifest = LayerManifest.model_validate_json(path.read_bytes())
+    else:
+        write_json(path, base.model_dump())
+        manifest = base
+    report = SplitRunReport(backend="hybrid" if files else "seethrough",
+                            plan_path=str(root / "plan.json") if plan else "",
+                            manifest_path=str(path), generated_layers=[s.id for s in manifest.layers],
+                            skipped_cached_layers=[], failed_layers={})
+    write_json(root / "split_report.json", report.model_dump())
+    return report
+
+
+def run_seethrough_split(image_path, plan, work_dir, *, python_exe=None, repo_dir=None,
+                         extra_args=None) -> SplitRunReport:
+    python = Path(python_exe if python_exe is not None else os.getenv("SEETHROUGH_PYTHON", ""))
+    repo_dir = repo_dir if repo_dir is not None else os.getenv("SEETHROUGH_REPO")
+    repo = Path(repo_dir or ".").resolve()
     script = repo / "inference/scripts/inference_psd.py"
-    if not python.is_file() or not os.getenv("SEETHROUGH_REPO") or not script.is_file():
+    if not python.is_file() or not repo_dir or not script.is_file():
         raise RuntimeError("Set SEETHROUGH_PYTHON to a Python executable and SEETHROUGH_REPO "
                            "to a checkout containing inference/scripts/inference_psd.py")
     root = Path(work_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
     with staging_directory(root) as tmp:
         output = tmp / "result.psd"
-        args = json.loads(os.getenv("SEETHROUGH_ARGS", '["--input","{input}","--output","{output}"]'))
+        args = extra_args
+        if args is None and "SEETHROUGH_ARGS" in os.environ:
+            args = json.loads(os.environ["SEETHROUGH_ARGS"])
+        if args is None:
+            code = script.read_text(encoding="utf-8")
+            if "--srcp" in code and "--save_dir" in code:
+                args = ["--srcp", "{input}", "--save_dir", "{out_dir}", "--save_to_psd",
+                        "--tblr_split", "--group_offload", "--disable_progressbar"]
+            else:
+                args = ["--input", "{input}", "--output", "{output}"]
+        env = os.environ.copy()
+        if (repo / ".hf_cache").is_dir():
+            env.setdefault("HF_HOME", str(repo / ".hf_cache"))
         if not isinstance(args, list) or not all(isinstance(v, str) for v in args):
             raise ValueError("SEETHROUGH_ARGS must be a JSON array of strings")
         argv = [v.replace("{input}", str(Path(image_path).resolve()))
                 .replace("{output}", str(output)).replace("{out_dir}", str(tmp)) for v in args]
         try:
             subprocess.run([str(python.resolve()), str(script.resolve()), *argv],
-                           cwd=repo, check=True)
+                           cwd=repo, check=True, env=env)
         except subprocess.CalledProcessError as exc:
             raise RuntimeError(f"See-through exited with code {exc.returncode}") from exc
         results = list(tmp.rglob("*.psd"))
         if len(results) != 1:
             raise RuntimeError("See-through must produce one PSD. Check SEETHROUGH_ARGS")
-        manifest = _unpack(results[0], image_path, root, plan)
-    write_json(root / "plan.json", plan.model_dump())
-    write_json(root / "manifest.json", manifest.model_dump())
-    return SplitRunReport(backend="seethrough", plan_path=str(root / "plan.json"),
-                          manifest_path=str(root / "manifest.json"),
-                          generated_layers=[s.id for s in manifest.layers],
-                          skipped_cached_layers=[], failed_layers={})
+        return unpack_seethrough_psd(results[0], image_path, root, plan)
 
 
-def merge_hybrid_layers(base_manifest_path, override_manifest_path, out_dir) -> Path:
+def merge_hybrid_layers(base_manifest_path, override_manifest_path, out_dir, *, project_only=False) -> Path:
+    root = Path(out_dir)
+    project = root.resolve()
+
     def load(filename):
         path = Path(filename)
         manifest = LayerManifest.model_validate_json(path.read_bytes())
         manifest.reference_image = str((path.parent / manifest.reference_image).resolve())
         for layer in manifest.layers:
-            layer.image_path = str((path.parent / layer.image_path).resolve())
+            image = (path.parent / layer.image_path).resolve()
+            if project_only and not image.is_relative_to(project):
+                raise ValueError("Hybrid layer outside project")
+            layer.image_path = image.relative_to(project).as_posix() if project_only else str(image)
         manifest.layers.sort(key=lambda s: s.z_index)
         return manifest
 
@@ -142,7 +204,6 @@ def merge_hybrid_layers(base_manifest_path, override_manifest_path, out_dir) -> 
     for index, layer in enumerate(merged):
         layer.z_index = index
     base.layers = merged
-    root = Path(out_dir)
     root.mkdir(parents=True, exist_ok=True)
     write_json(root / "manifest.json", base.model_dump())
     return root / "manifest.json"

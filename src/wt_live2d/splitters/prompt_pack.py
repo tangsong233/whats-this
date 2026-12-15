@@ -254,24 +254,36 @@ def import_layer_image(image_bytes: bytes, source_image_path, plan: SplitPlan, w
         pixels = ops.paste_crop_to_canvas(pixels, box, w, h)
 
     root = Path(work_dir)
+    filename = f"layers/{part_id}.png"
+    (root / "layers").mkdir(parents=True, exist_ok=True)
+    with _atomic(root / filename) as temp:
+        temp.write_bytes(_png(pixels))
+    status = _finish_import(root, plan, source_image_path, w, h, [part_id], "manual")
+    return dict(part_id=part_id, name=part.name, layer_path=filename,
+                placement=placement, matte_applied=applied, **status)
+
+
+def _finish_import(root, plan, source_image_path, w, h, imported, backend):
+    from .seethrough_adapter import _fine_files, _write_fine_manifest
+
+    files = _fine_files(root, plan)
+    hybrid = _write_fine_manifest(root, plan, source_image_path, w, h, files)
     report_path = root / "split_report.json"
     manifest_path = root / "manifest.json"
-    report = json.loads(report_path.read_bytes()) if report_path.exists() else dict(
-        backend="manual", plan_path=str(root / "plan.json"), manifest_path=str(manifest_path),
-        skipped_cached_layers=[])
-    report["generated_layers"] = list(dict.fromkeys([*report.get("generated_layers", []), part_id]))
-    report.setdefault("failed_layers", {}).pop(part_id, None)
-    files = {p.id: f"layers/{p.id}.png" for p in parts
-             if p.id == part_id or (root / "layers" / f"{p.id}.png").is_file()}
-    manifest = plan.to_layer_manifest(w, h, Path(source_image_path).resolve(), files)
-    (root / "layers").mkdir(parents=True, exist_ok=True)
-    with _atomic(root / files[part_id]) as temp:
-        temp.write_bytes(_png(pixels))
-    write_json(manifest_path, manifest.model_dump())
+    report = json.loads(report_path.read_bytes()) if report_path.exists() else {}
+    if hybrid:
+        report["backend"] = "hybrid"
+    elif not report.get("backend") or report["backend"] == "seethrough":
+        report["backend"] = backend
+    report["plan_path"] = str(root / "plan.json")
+    report["manifest_path"] = str(manifest_path)
+    report.setdefault("skipped_cached_layers", [])
+    report["generated_layers"] = list(dict.fromkeys([*report.get("generated_layers", []), *imported]))
+    for part_id in imported:
+        report.setdefault("failed_layers", {}).pop(part_id, None)
     write_json(report_path, report)
-    return dict(part_id=part_id, name=part.name, layer_path=files[part_id],
-                placement=placement, matte_applied=applied, ready_count=len(files),
-                total_count=len(parts), manifest_path=str(manifest_path))
+    return dict(hybrid_merged=hybrid, ready_count=len(files),
+                total_count=len(plan.layers_front_to_back), manifest_path=str(manifest_path))
 
 
 def match_nine_view_key(filename: str) -> str:

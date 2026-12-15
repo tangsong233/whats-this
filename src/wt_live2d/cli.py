@@ -38,11 +38,28 @@ def _generation(args):
     planner = planner_model_from_env(PLANNER_MODEL)
     model = os.getenv("GEMINI_IMAGE_MODEL") or IMAGE_MODEL
     root = Path(args.out)
-    if args.command in ("export-prompt-pack", "import-layer", "import-nine-view"):
+    if args.command == "unpack-seethrough-psd":
+        from .splitters.seethrough_adapter import unpack_seethrough_psd
+
+        plan = SplitPlan.model_validate_json(Path(args.plan).read_bytes()) if args.plan else None
+        report = unpack_seethrough_psd(args.psd, args.image, root, plan)
+        print(report.model_dump_json(indent=2))
+    elif args.command in ("export-grid-pack", "import-grid", "export-prompt-pack", "import-layer", "import-nine-view"):
         from .splitters.prompt_pack import export_prompt_pack, import_layer_image, import_nine_view_image
 
         plan = SplitPlan.model_validate_json(Path(args.plan).read_bytes())
-        if args.command == "export-prompt-pack":
+        if args.command == "export-grid-pack":
+            from .splitters.grid_pack import export_grid_pack
+
+            result = export_grid_pack(args.image, plan, root, preset=args.preset,
+                                      layer_ids=_csv(args.layers) if args.layers is not None else None)
+        elif args.command == "import-grid":
+            from .splitters.grid_pack import import_grid_sheet_image
+
+            path = Path(args.file)
+            result = import_grid_sheet_image(path.read_bytes(), args.image, plan, root, filename=path.name,
+                                             sheet_id=args.sheet_id, preset=args.preset, matte_mode=args.matte)
+        elif args.command == "export-prompt-pack":
             result = export_prompt_pack(args.image, plan, root,
                                         layer_ids=_csv(args.layers) if args.layers is not None else None)
         elif args.command == "import-nine-view":
@@ -66,11 +83,11 @@ def _generation(args):
         print(root / "plan.json")
     elif args.command == "split":
         plan = SplitPlan.model_validate_json(Path(args.plan).read_bytes())
-        client = GoogleGenAIAdapter() if args.backend == "nb3" or args.nine_view else None
+        client = GoogleGenAIAdapter() if args.backend in ("nb3", "nb3-grid") or args.nine_view else None
         ids = [key.strip() for key in args.layers.split(",")] if args.layers is not None else None
         try:
             report = run_split_stage(
-                client, args.image, plan, root, backend=args.backend, nine_view=args.nine_view,
+                client, args.image, plan, root, backend=args.backend, nine_view=args.nine_view, grid_preset=args.grid_preset,
                 native_alpha=not args.chroma_fallback, layer_ids=ids, force=args.force, image_model=model)
         finally:
             _close(client)
@@ -114,16 +131,28 @@ def main(argv=None):
     nine = commands.add_parser("import-nine-view", help="import a head direction or a 3x3 sheet")
     nine.add_argument("--view", default="auto", choices=("auto", "sheet", "c", "l", "r", "u", "d", "ul", "ur", "dl", "dr"))
     nine.add_argument("--file", required=True)
+    presets = ("core_face", "essential", "full")
+    grid = commands.add_parser("export-grid-pack", help="export sprite sheet prompts and references")
+    ingest = commands.add_parser("import-grid", help="slice and matte a sprite sheet")
+    unpack = commands.add_parser("unpack-seethrough-psd", help="import a layered See-through PSD")
+    unpack.add_argument("--psd", required=True)
+    unpack.add_argument("--plan")
+    for command in (grid, ingest):
+        command.add_argument("--preset", choices=presets, default="core_face")
+    grid.add_argument("--layers")
+    ingest.add_argument("--sheet-id")
+    ingest.add_argument("--file", required=True)
+    ingest.add_argument("--matte", choices=("auto", "alpha", "chroma", "raw"), default="auto")
     pack.add_argument("--layers")
     layer.add_argument("--file", required=True)
     layer.add_argument("--part-id")
     layer.add_argument("--matte", choices=("auto", "alpha", "chroma", "raw"), default="auto")
     layer.add_argument("--placement", choices=("auto", "crop", "canvas"), default="auto")
-    for command in (pack, layer, nine):
+    for command in (pack, layer, nine, grid, ingest):
         command.add_argument("--plan", required=True)
-    for command in (refine, plan, split, run, pack, layer, nine):
+    for command in (refine, plan, split, run, pack, layer, nine, grid, ingest, unpack):
         command.add_argument("--out", required=True)
-    for command in (plan, split, run, pack, layer, nine):
+    for command in (plan, split, run, pack, layer, nine, grid, ingest, unpack):
         command.add_argument("--image", required=True)
     for command in (plan, run):
         command.add_argument("--mode", choices=("preset", "dynamic"), default="preset")
@@ -137,7 +166,8 @@ def main(argv=None):
         command.add_argument("--no-psd", action="store_true")
         command.add_argument("--max-shift", type=int)
     split.add_argument("--plan", required=True)
-    split.add_argument("--backend", choices=("nb3", "seethrough"), default="nb3")
+    split.add_argument("--backend", choices=("nb3", "nb3-grid", "seethrough"), default="nb3")
+    split.add_argument("--grid-preset", choices=presets, default="core_face")
     split.add_argument("--layers")
     split.add_argument("--force", action="store_true")
     run.add_argument("--apose", action="store_true")
@@ -223,7 +253,8 @@ def main(argv=None):
                                    nine_view_sheet_path=args.nine_view_sheet)
             print(report.model_dump_json(indent=2))
             return int(any(export.errors for export in report.exports))
-        if args.command in ("plan", "split", "run", "export-prompt-pack", "import-layer", "import-nine-view"):
+        if args.command in ("plan", "split", "run", "export-prompt-pack", "import-layer", "import-nine-view",
+                            "export-grid-pack", "import-grid", "unpack-seethrough-psd"):
             return _generation(args)
         if args.command == "validate-manifest":
             manifest = read_manifest(args.manifest)

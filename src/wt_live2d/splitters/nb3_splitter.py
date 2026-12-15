@@ -10,7 +10,7 @@ from PIL import Image, ImageColor
 from ..schema.split import NineViewReport, RecommendedCrops, SplitPlan, SplitRunReport
 from . import image_ops as ops
 from .base import load_mit_presets, preset_part, write_json
-from .gemini_client import GeminiClientProtocol
+from .gemini_client import FatalGenerationError, GeminiClientProtocol
 
 IMAGE_MODEL = "gemini-nano-banana-3"
 PLANNER_MODEL = "gemini-4-neon"
@@ -132,6 +132,7 @@ def _request_parts(part, plan, source, hair, templates, native, remove_front):
 def run_nb3_split(client: GeminiClientProtocol, image_path, plan: SplitPlan, work_dir, *,
                   native_alpha=True, remove_front_hair_for_back=True, layer_ids=None,
                   force=False, image_model=IMAGE_MODEL, strict_fail=False) -> SplitRunReport:
+    native_alpha = native_alpha and getattr(client, "supports_native_alpha", True)
     selected = None if layer_ids is None else set(layer_ids)
     if selected is not None and (not selected or selected - {p.id for p in plan.layers_front_to_back}):
         raise ValueError("empty or unknown layer IDs")
@@ -180,7 +181,7 @@ def run_nb3_split(client: GeminiClientProtocol, image_path, plan: SplitPlan, wor
                 hair.append(path)
         except Exception as exc:
             report.failed_layers[key] = str(exc)
-            if strict_fail:
+            if strict_fail or isinstance(exc, FatalGenerationError):
                 break
     if files:
         manifest = plan.to_layer_manifest(w, h, Path(image_path).resolve(), files)

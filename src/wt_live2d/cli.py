@@ -31,12 +31,12 @@ def _generation(args):
     from .schema.split import SplitPlan
     from .splitters.base import write_json
     from .splitters.gemini_client import (
-        GoogleGenAIAdapter, _close, build_planner_client_from_env, planner_model_from_env,
+        _close, build_image_client_from_env, build_planner_client_from_env,
+        image_backend, image_model_from_env, planner_model_from_env,
     )
     from .splitters.nb3_splitter import IMAGE_MODEL, PLANNER_MODEL, plan_with_gemini
 
     planner = planner_model_from_env(PLANNER_MODEL)
-    model = os.getenv("GEMINI_IMAGE_MODEL") or IMAGE_MODEL
     root = Path(args.out)
     if args.command == "unpack-seethrough-psd":
         from .splitters.seethrough_adapter import unpack_seethrough_psd
@@ -83,7 +83,9 @@ def _generation(args):
         print(root / "plan.json")
     elif args.command == "split":
         plan = SplitPlan.model_validate_json(Path(args.plan).read_bytes())
-        client = GoogleGenAIAdapter() if args.backend in ("nb3", "nb3-grid") or args.nine_view else None
+        needs_image = args.backend in ("nb3", "nb3-grid") or args.nine_view
+        model = image_model_from_env(IMAGE_MODEL) if needs_image else IMAGE_MODEL
+        client = build_image_client_from_env() if needs_image else None
         ids = [key.strip() for key in args.layers.split(",")] if args.layers is not None else None
         try:
             report = run_split_stage(
@@ -99,14 +101,21 @@ def _generation(args):
         if (args.rig and not args.no_psd and not os.getenv("PSD2LIVE_MCP_TOKEN", "").strip()
                 and not psd2live_mcp.discover_local_psd2live_mcp()[1]):
             raise ValueError("PSD2LIVE_MCP_TOKEN is required")
-        report = run_end_to_end_pipeline(
-            args.image, root, mode=args.mode, intent=args.intent, apose=args.apose,
-            nine_view=args.nine_view, native_alpha=not args.chroma_fallback,
-            planner_model=planner, image_model=model, build_psd=not args.no_psd,
-            enable_edge_refine=not args.no_edge_refine, enable_face_clean=not args.no_face_clean,
-            max_shift=args.max_shift, rig=args.rig, qa=args.qa,
-            qa_config=_qa_config(args.qa_visual_review),
-            rig_config=RigConfig(export_targets=_csv(args.rig_targets)) if args.rig else None)
+        model = image_model_from_env(IMAGE_MODEL)
+        # Dynamic planning and QA use the pipeline's combined client factory.
+        image_only = args.mode == "preset" and not args.qa and image_backend() != "gemini"
+        client = build_image_client_from_env() if image_only else None
+        try:
+            report = run_end_to_end_pipeline(
+                args.image, root, client=client, mode=args.mode, intent=args.intent, apose=args.apose,
+                nine_view=args.nine_view, native_alpha=not args.chroma_fallback,
+                planner_model=planner, image_model=model, build_psd=not args.no_psd,
+                enable_edge_refine=not args.no_edge_refine, enable_face_clean=not args.no_face_clean,
+                max_shift=args.max_shift, rig=args.rig, qa=args.qa,
+                qa_config=_qa_config(args.qa_visual_review),
+                rig_config=RigConfig(export_targets=_csv(args.rig_targets)) if args.rig else None)
+        finally:
+            _close(client)
         print(f"MAE {report.mae_before:.4f} -> {report.mae_after:.4f}")
     return 0
 

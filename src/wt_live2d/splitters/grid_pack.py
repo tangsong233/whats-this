@@ -10,6 +10,7 @@ from PIL import Image, ImageColor
 from ..schema.split import SplitPlan, SplitRunReport
 from . import image_ops as ops
 from .base import load_mit_presets, write_json
+from .gemini_client import FatalGenerationError
 from .nb3_splitter import IMAGE_MODEL, _Cache, _hash, _on_background, _png, _read, build_ref8_anatomy_cues
 from .prompt_pack import _apply_matte, _atomic, _box, _decode, _finish_import, _key, build_nine_view_entries
 
@@ -272,7 +273,7 @@ def run_nb3_grid_split(client, image_path, plan: SplitPlan, work_dir, *, preset=
             dest.extend(status["imported_layers"])
         except Exception as exc:
             report.failed_layers.update({c["id"]: str(exc) for c in sheet["cells"]})
-            if strict_fail:
+            if strict_fail or isinstance(exc, FatalGenerationError):
                 break
     write_json(root / "split_report.json", report.model_dump())
     if not (report.generated_layers or report.skipped_cached_layers) or (strict_fail and report.failed_layers):

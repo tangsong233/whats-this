@@ -1,5 +1,6 @@
 import base64
 import json
+import math
 import os
 import re
 import time
@@ -14,6 +15,10 @@ ImageInput = bytes | bytearray | Sequence[bytes]
 
 
 class GeminiGenerationError(RuntimeError):
+    pass
+
+
+class FatalGenerationError(GeminiGenerationError):
     pass
 
 
@@ -48,6 +53,8 @@ def _image_bytes(result):
 
 
 class GoogleGenAIAdapter:
+    supports_native_alpha = True
+
     def __init__(self, api_key=None, *, vertexai=None, max_retries=2, backoff_seconds=1.0):
         key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
         if not key:
@@ -226,6 +233,10 @@ class CompositeGeminiClient:
         self.planner_client = planner_client
         self.image_client = image_client
 
+    @property
+    def supports_native_alpha(self) -> bool:
+        return bool(getattr(self.image_client, "supports_native_alpha", True))
+
     def plan_json(self, *args, **kwargs):
         if self.planner_client is None:
             raise ValueError("Missing planner client")
@@ -267,12 +278,236 @@ def build_planner_client_from_env():
     return OpenAICompatPlannerAdapter(os.getenv("WT_PLANNER_BASE_URL"), os.getenv("WT_PLANNER_API_KEY"))
 
 
+def _aspect_to_openai_size(aspect_ratio: str) -> str:
+    if re.fullmatch(r"[1-9][0-9]*x[1-9][0-9]*", aspect_ratio):
+        return aspect_ratio
+    if aspect_ratio in ("3:2", "4:3", "5:4"):
+        return "1536x1024"
+    if aspect_ratio in ("2:3", "3:4", "4:5"):
+        return "1024x1536"
+    if aspect_ratio in ("16:9", "2:1", "21:9", "4:1", "8:1"):
+        return "1792x1024"
+    if aspect_ratio in ("9:16", "1:2", "1:4", "1:8"):
+        return "1024x1792"
+    return "1024x1024"
+
+
+class _Cooldown:
+    def __init__(self, interval, clock, sleeper):
+        self.interval = float(interval)
+        if not math.isfinite(self.interval) or not 0 <= self.interval <= 300:
+            raise ValueError("Image cooldown must be between 0 and 300 seconds")
+        self.clock = clock
+        self.sleep = sleeper
+        self.last = None
+
+    def wait(self):
+        now = self.clock()
+        if self.last is not None:
+            remaining = self.interval - (now - self.last)
+            if remaining > 0:
+                self.sleep(remaining)
+                now = self.clock()
+        self.last = now
+
+
+def _decode_b64(data):
+    if isinstance(data, str) and data:
+        try:
+            return base64.b64decode(data, validate=True)
+        except ValueError:
+            pass
+    raise GeminiGenerationError("Invalid base64 image")
+
+
+class _ImageGateway:
+    supports_native_alpha = False
+
+    def __init__(self, base_url, api_key=None, *, min_interval_seconds=15.0,
+                 timeout_seconds=300.0, http_client=None, clock=time.monotonic, sleeper=time.sleep):
+        self.root = _gateway_root(base_url)
+        self._fatal_status = None
+        self._cooldown = _Cooldown(min_interval_seconds, clock, sleeper)
+        self._headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        self._owned = http_client is None
+        self.client = httpx.Client(timeout=timeout_seconds) if self._owned else http_client
+
+    def close(self):
+        if self._owned:
+            self.client.close()
+
+    def plan_json(self, *args, **kwargs):
+        raise NotImplementedError
+
+    def _before_generation(self):
+        # A partial split may still be followed by a nine-view stage.
+        if self._fatal_status is not None:
+            raise FatalGenerationError(f"Image gateway HTTP {self._fatal_status}")
+        self._cooldown.wait()
+
+    def _check_status(self, status):
+        if not 200 <= status < 300:
+            fatal = status in (401, 403, 429) or 500 <= status < 600
+            if fatal:
+                self._fatal_status = status
+                raise FatalGenerationError(f"Image gateway HTTP {status}")
+            raise GeminiGenerationError(f"Image gateway HTTP {status}")
+
+    def _request(self, method, url, *, fallback=None, **kwargs):
+        # A generation POST may already have been billed even on timeout.
+        try:
+            with self.client.stream(method, url, headers=self._headers,
+                                    follow_redirects=False, **kwargs) as response:
+                if response.status_code != 404 or not fallback:
+                    self._check_status(response.status_code)
+                    response.read()
+                    result = response.json()
+                    if not isinstance(result, dict):
+                        raise GeminiGenerationError("Invalid image gateway response")
+                    return result
+            return self._request("GET", fallback)
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+            raise GeminiGenerationError("Image gateway request or JSON decoding failed") from None
+
+    def list_models(self) -> list[str]:
+        try:
+            return _model_ids(self._request("GET", self.root + "/models"))
+        except (KeyError, ValueError):
+            raise GeminiGenerationError("Invalid models response") from None
+
+
+class OpenAICompatImageAdapter(_ImageGateway):
+    def _download(self, url):
+        limit = 32 * 1024 * 1024
+        try:
+            if re.search(r"[\s\\#\x00-\x1f\x7f]", url):
+                raise ValueError
+            _gateway_root(url.partition("?")[0])
+            # Signed download URLs must never receive the gateway credentials.
+            with self.client.stream("GET", url, follow_redirects=False, auth=None) as response:
+                self._check_status(response.status_code)
+                if int(response.headers.get("content-length", "0")) > limit:
+                    raise GeminiGenerationError("Image exceeds 32 MiB")
+                data = bytearray()
+                for chunk in response.iter_bytes():
+                    if len(data) + len(chunk) > limit:
+                        raise GeminiGenerationError("Image exceeds 32 MiB")
+                    data.extend(chunk)
+                if data:
+                    return bytes(data)
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+            raise GeminiGenerationError("Invalid image URL or download failed") from None
+        raise GeminiGenerationError("Empty image download")
+
+    def generate_image(self, model, prompt, reference_images_png_bytes, *, aspect_ratio="1:1",
+                       image_size="2K", transparent=False, thinking_level="medium") -> bytes:
+        self._before_generation()
+        fields = dict(model=model, prompt=prompt, size=_aspect_to_openai_size(aspect_ratio),
+                      response_format="b64_json")
+        refs = reference_images_png_bytes
+        if refs:
+            field = "image" if len(refs) == 1 else "image[]"
+            files = [(field, (f"ref_{i}.png", data, "image/png")) for i, data in enumerate(refs)]
+            result = self._request("POST", self.root + "/images/edits",
+                                   data=dict(fields, n="1"), files=files)
+        else:
+            result = self._request("POST", self.root + "/images/generations", json=dict(fields, n=1))
+        items = result.get("data")
+        if isinstance(items, list) and items and isinstance(items[0], dict):
+            item = items[0]
+            if "b64_json" in item:
+                return _decode_b64(item["b64_json"])
+            if isinstance(item.get("url"), str):
+                return self._download(item["url"])
+        raise GeminiGenerationError("No image in OpenAI response")
+
+
+class GeminiRestImageAdapter(_ImageGateway):
+    def __init__(self, base_url, api_key=None, *, min_interval_seconds=15.0,
+                 timeout_seconds=300.0, http_client=None, clock=time.monotonic, sleeper=time.sleep):
+        super().__init__(base_url, api_key, min_interval_seconds=min_interval_seconds,
+                         timeout_seconds=timeout_seconds, http_client=http_client, clock=clock, sleeper=sleeper)
+        if api_key:
+            self._headers["x-goog-api-key"] = api_key
+        self._beta = (self.root if self.root.endswith("/v1beta")
+                      else self.root.removesuffix("/v1") + "/v1beta")
+
+    def list_models(self) -> list[str]:
+        if self.root.endswith(("/v1", "/v1beta")):
+            result = self._request("GET", self.root + "/models")
+        else:
+            result = self._request("GET", self.root + "/v1/models", fallback=self._beta + "/models")
+        if isinstance(result.get("data"), list):
+            names = _model_ids(result)
+        elif isinstance(result.get("models"), list):
+            names = [m["name"] for m in result["models"]
+                     if isinstance(m, dict) and isinstance(m.get("name"), str)]
+        else:
+            raise GeminiGenerationError("Invalid models response")
+        return [name.removeprefix("models/") for name in names]
+
+    def generate_image(self, model, prompt, reference_images_png_bytes, *, aspect_ratio="1:1",
+                       image_size="2K", transparent=False, thinking_level="medium") -> bytes:
+        model = model.removeprefix("models/")
+        if ".." in model or not re.fullmatch(r"[A-Za-z0-9._:-]+", model):
+            raise ValueError("Invalid Gemini image model")
+        self._before_generation()
+        parts = [{"inlineData": {"mimeType": "image/png", "data": base64.b64encode(ref).decode("ascii")}}
+                 for ref in reference_images_png_bytes]
+        parts.append({"text": prompt})
+        body = {"contents": [{"role": "user", "parts": parts}],
+                "generationConfig": {"responseModalities": ["IMAGE"],
+                                     "imageConfig": {"aspectRatio": aspect_ratio, "imageSize": image_size}}}
+        result = self._request("POST", f"{self._beta}/models/{model}:generateContent", json=body)
+        candidates = result.get("candidates")
+        if not isinstance(candidates, list):
+            raise GeminiGenerationError("Invalid Gemini REST candidates")
+        for candidate in candidates:
+            content = candidate.get("content") if isinstance(candidate, dict) else None
+            if not isinstance(content, dict) or not isinstance(content.get("parts"), list):
+                continue
+            for part in content["parts"]:
+                if not isinstance(part, dict):
+                    continue
+                inline = part.get("inlineData") or part.get("inline_data")
+                if isinstance(inline, dict):
+                    mime = inline.get("mimeType") or inline.get("mime_type")
+                    if isinstance(mime, str) and mime.startswith("image/"):
+                        return _decode_b64(inline.get("data"))
+        raise GeminiGenerationError("No image in Gemini REST response")
+
+
+def image_backend() -> str:
+    backend = os.getenv("WT_IMAGE_BACKEND", "gemini").strip().lower()
+    if backend not in ("gemini", "openai_images", "gemini_rest"):
+        raise ValueError("Invalid WT_IMAGE_BACKEND")
+    return backend
+
+
+def image_model_from_env(default: str) -> str:
+    backend = image_backend()
+    model = os.getenv("GEMINI_IMAGE_MODEL")
+    if backend == "gemini":
+        return model or default
+    fallback = "nano3" if backend == "openai_images" else "gemini-3.1-flash-image"
+    return os.getenv("WT_IMAGE_MODEL") or model or fallback
+
+
+def build_image_client_from_env():
+    backend = image_backend()
+    if backend == "gemini":
+        return GoogleGenAIAdapter()
+    adapter = OpenAICompatImageAdapter if backend == "openai_images" else GeminiRestImageAdapter
+    return adapter(os.getenv("WT_IMAGE_BASE_URL"), os.getenv("WT_IMAGE_API_KEY"),
+                   min_interval_seconds=os.getenv("WT_IMAGE_COOLDOWN_SECONDS", "15"))
+
+
 def build_gemini_client_from_env():
-    if planner_backend() == "gemini":
+    if planner_backend() == image_backend() == "gemini":
         return GoogleGenAIAdapter()
     planner = build_planner_client_from_env()
     try:
-        return CompositeGeminiClient(planner, GoogleGenAIAdapter())
+        return CompositeGeminiClient(planner, build_image_client_from_env())
     except Exception:
-        planner.close()
+        _close(planner)
         raise

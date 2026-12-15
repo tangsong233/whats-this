@@ -23,7 +23,9 @@ from ..schema.project import Contract
 from ..schema.qa import QAConfig
 from ..schema.rig import RigConfig
 from ..schema.split import SplitPlan
-from ..splitters.gemini_client import GoogleGenAIAdapter, OpenAICompatPlannerAdapter, _gateway_root
+from ..splitters.gemini_client import (
+    GeminiRestImageAdapter, GoogleGenAIAdapter, OpenAICompatImageAdapter, OpenAICompatPlannerAdapter, _gateway_root,
+)
 from ..splitters.base import write_json
 from ..splitters.prompt_pack import (
     build_nine_view_entries, build_prompt_entries, export_prompt_pack, import_layer_image, import_nine_view_image,
@@ -45,6 +47,11 @@ class PanelRuntimeConfig(Contract):
     planner_base_url: str = "http://127.0.0.1:3425/v1"
     planner_api_key: str | None = Field(default=None, repr=False, exclude=True)
     planner_model: str = "auto/gemini-3.5-flash"
+    image_backend: Literal["gemini", "openai_images", "gemini_rest"] = "gemini"
+    image_base_url: str = "http://127.0.0.1:8000/v1"
+    image_api_key: str | None = Field(default=None, repr=False, exclude=True)
+    image_model: str = "nano3"
+    image_cooldown_seconds: float = Field(default=15.0, ge=0.0, le=300.0)
     gemini_api_key: str | None = Field(default=None, repr=False, exclude=True)
     gemini_planner_model: str = "gemini-4-neon"
     gemini_image_model: str = "gemini-nano-banana-3"
@@ -61,7 +68,7 @@ class PanelRuntimeConfig(Contract):
             raise ValueError("路径不能包含控制字符")
         return value
 
-    @field_validator("planner_base_url")
+    @field_validator("planner_base_url", "image_base_url")
     @classmethod
     def gateway(cls, value):
         return _gateway_root(value)
@@ -75,14 +82,14 @@ class PanelRuntimeConfig(Contract):
 
     def public(self):
         result = self.model_dump()
-        for key in ("gemini_api_key", "planner_api_key", "psd2live_token"):
+        for key in ("gemini_api_key", "planner_api_key", "image_api_key", "psd2live_token"):
             value = getattr(self, key)
             result[key + "_set"] = bool(value)
             result[key + "_prefix"] = value[:6] + "..." if value and len(value) > 6 else ""
         return result
 
     def redact(self, message):
-        keys = (self.gemini_api_key, self.planner_api_key, self.psd2live_token)
+        keys = (self.gemini_api_key, self.planner_api_key, self.image_api_key, self.psd2live_token)
         for key in sorted(filter(None, keys), key=len, reverse=True):
             message = message.replace(key, "[已隐藏]")
         return message
@@ -182,7 +189,7 @@ class SessionClient:
 
 class PanelState:
     def __init__(self, projects_root, *, gemini_factory=None, mcp_client_factory=None, planner_factory=None,
-                 load_env: bool = True):
+                 image_factory=None, load_env: bool = True):
         self.root = Path(projects_root).absolute()
         if self.root.is_symlink() or self.root.is_junction():
             raise ValueError("项目根目录不能是链接")
@@ -194,6 +201,9 @@ class PanelState:
                 "seethrough_python": "SEETHROUGH_PYTHON", "seethrough_repo": "SEETHROUGH_REPO",
                 "planner_api_key": "WT_PLANNER_API_KEY", "gemini_api_key": "GEMINI_API_KEY",
                 "psd2live_token": "PSD2LIVE_MCP_TOKEN", "planner_backend": "WT_PLANNER_BACKEND",
+                "image_backend": "WT_IMAGE_BACKEND", "image_base_url": "WT_IMAGE_BASE_URL",
+                "image_api_key": "WT_IMAGE_API_KEY", "image_model": "WT_IMAGE_MODEL",
+                "image_cooldown_seconds": "WT_IMAGE_COOLDOWN_SECONDS",
                 "planner_base_url": "WT_PLANNER_BASE_URL", "planner_model": "WT_PLANNER_MODEL",
                 "gemini_vertexai": "GEMINI_VERTEXAI", "gemini_planner_model": "GEMINI_PLANNER_MODEL",
                 "gemini_image_model": "GEMINI_IMAGE_MODEL", "psd2live_endpoint": "PSD2LIVE_MCP_ENDPOINT",
@@ -201,7 +211,14 @@ class PanelState:
             for key, name in env.items():
                 value = os.getenv(name, "").strip()
                 if value:
-                    self._initial_value(key, value.lower() in ("1", "true", "yes") if key == "gemini_vertexai" else value)
+                    if key == "gemini_vertexai":
+                        value = value.lower() in ("1", "true", "yes")
+                    elif key == "image_cooldown_seconds":
+                        try:
+                            value = float(value)
+                        except ValueError:
+                            continue
+                    self._initial_value(key, value)
         try:
             prefs = json.loads(self._settings_path().read_text(encoding="utf-8"))
         except (OSError, ValueError, RecursionError):
@@ -216,6 +233,7 @@ class PanelState:
             if (endpoint and not os.getenv("PSD2LIVE_MCP_ENDPOINT", "").strip()
                     and not (isinstance(prefs, dict) and "psd2live_endpoint" in prefs)):
                 self._initial_value("psd2live_endpoint", endpoint)
+        self.image_factory = image_factory
         self.planner_factory = planner_factory
         self.gemini_factory = gemini_factory
         self.mcp_client_factory = mcp_client_factory
@@ -241,6 +259,7 @@ class PanelState:
         data = {k: getattr(self.config, k) for k in PanelRuntimeConfig.model_fields}
         updates = updates.copy()
         for key, clear in (("planner_api_key", "clear_planner_key"),
+                           ("image_api_key", "clear_image_key"),
                            ("gemini_api_key", "clear_gemini_key"),
                            ("psd2live_token", "clear_psd2live_token")):
             remove = updates.pop(clear, False)
@@ -287,15 +306,49 @@ class PanelState:
         try:
             client = self.planner_factory(cfg) if self.planner_factory else OpenAICompatPlannerAdapter(
                 cfg.planner_base_url, cfg.planner_api_key, max_retries=0, timeout_seconds=5.0)
-            try:
-                models = client.list_models()
-            finally:
-                client.close()
-            return dict(result, ok=True, models=[saved.redact(cfg.redact(m)) for m in models[:300]],
-                        count=len(models), error=None)
+            return self._probe_models(client, result, saved, cfg)
         except Exception as exc:
-            return dict(result, ok=False, models=[], count=0,
-                        error=saved.redact(cfg.redact(str(exc) or type(exc).__name__)))
+            return self._probe_error(exc, result, saved, cfg)
+
+    def _image_adapter(self, cfg, *, probe=False):
+        if self.image_factory:
+            return self.image_factory(cfg)
+        adapter = OpenAICompatImageAdapter if cfg.image_backend == "openai_images" else GeminiRestImageAdapter
+        if probe:
+            return adapter(cfg.image_base_url, cfg.image_api_key, min_interval_seconds=0, timeout_seconds=5.0)
+        return adapter(cfg.image_base_url, cfg.image_api_key, min_interval_seconds=cfg.image_cooldown_seconds)
+
+    def probe_image(self, overrides=None) -> dict:
+        updates = {} if overrides is None else overrides
+        if not isinstance(updates, dict) or updates.keys() - {
+                "image_backend", "image_base_url", "image_api_key", "clear_image_key"}:
+            raise ValueError("无效探测参数")
+        with self.lock:
+            saved = self.config
+            cfg = self._candidate(updates)
+        if cfg.image_backend == "gemini":
+            return dict(ok=bool(cfg.gemini_api_key), backend="gemini", vertexai=cfg.gemini_vertexai,
+                        models=[cfg.gemini_image_model], count=1,
+                        error=None if cfg.gemini_api_key else "未配置 Gemini API 密钥")
+        result = dict(backend=cfg.image_backend, base_url=cfg.image_base_url)
+        try:
+            return self._probe_models(self._image_adapter(cfg, probe=True), result, saved, cfg)
+        except Exception as exc:
+            return self._probe_error(exc, result, saved, cfg)
+
+    @staticmethod
+    def _probe_models(client, result, saved, cfg):
+        try:
+            models = client.list_models()
+        finally:
+            client.close()
+        return dict(result, ok=True, models=[saved.redact(cfg.redact(m)) for m in models[:300]],
+                    count=len(models), error=None)
+
+    @staticmethod
+    def _probe_error(exc, result, saved, cfg):
+        return dict(result, ok=False, models=[], count=0,
+                    error=saved.redact(cfg.redact(str(exc) or type(exc).__name__)))
 
     def project(self, name, create=False):
         path = local_file(self.root, project_name(name))
@@ -638,6 +691,14 @@ class PanelState:
                 stack.callback(adapter.close)
             return SessionClient(adapter, cfg, activity)
 
+        def image_client():
+            if cfg.image_backend == "gemini":
+                return gemini()
+            adapter = self._image_adapter(cfg)
+            stack.callback(adapter.close)
+            return SessionClient(adapter, cfg, activity)
+
+        effective_image_model = cfg.gemini_image_model if cfg.image_backend == "gemini" else cfg.image_model
         compat = cfg.planner_backend == "openai_compat"
         effective_planner_model = cfg.planner_model if compat else cfg.gemini_planner_model
 
@@ -662,11 +723,11 @@ class PanelState:
             if action == "plan":
                 return {"layers": len(plan.layers_front_to_back)}
         images = dict(nine_view=opt.nine_view, native_alpha=opt.native_alpha,
-                      image_model=cfg.gemini_image_model)
+                      image_model=effective_image_model)
         if action == "split":
             plan = SplitPlan.model_validate_json(plan_path.read_bytes())
             total = len(opt.layer_ids or plan.layers_front_to_back)
-            client = gemini() if opt.backend != "seethrough" or opt.nine_view else None
+            client = image_client() if opt.backend != "seethrough" or opt.nine_view else None
             if opt.backend == "nb3-grid":
                 images.update(grid_preset=opt.grid_preset)
             elif opt.backend == "seethrough":
@@ -725,11 +786,12 @@ class PanelState:
             if any(item.errors for item in report.exports):
                 raise RuntimeError("部分导出失败，请查看建模报告")
             return dict(exports=len(report.exports), state=report.final_state)
-        if compat:
-            planning["planner_client"] = planner()
+        if compat or cfg.image_backend != "gemini":
+            if opt.mode == "dynamic":
+                planning["planner_client"] = planner()
             if opt.qa and opt.use_visual_review:
                 planning["qa_client"] = planner()
         report = pipeline.run_end_to_end_pipeline(
-            source, root, client=gemini(), apose=opt.apose, rig=opt.rig, rig_config=rig_cfg,
+            source, root, client=image_client(), apose=opt.apose, rig=opt.rig, rig_config=rig_cfg,
             rig_client=mcp, qa=opt.qa, qa_config=qa_cfg, **planning, **images, **refine)
         return report.model_dump(include={"mae_before", "mae_after"})

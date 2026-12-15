@@ -29,7 +29,8 @@ from wt_live2d.rigging import psd2live_mcp
 
 @pytest.fixture(autouse=True)
 def isolate_panel_env(monkeypatch):
-    for name in ("WT_PLANNER_BACKEND", "WT_PLANNER_BASE_URL", "WT_PLANNER_API_KEY", "WT_PLANNER_MODEL",
+    for name in ("WT_IMAGE_BACKEND", "WT_IMAGE_BASE_URL", "WT_IMAGE_API_KEY", "WT_IMAGE_MODEL",
+                 "WT_IMAGE_COOLDOWN_SECONDS", "WT_PLANNER_BACKEND", "WT_PLANNER_BASE_URL", "WT_PLANNER_API_KEY", "WT_PLANNER_MODEL",
                  "GEMINI_API_KEY", "GEMINI_VERTEXAI", "GEMINI_PLANNER_MODEL", "GEMINI_IMAGE_MODEL",
                  "PSD2LIVE_MCP_ENDPOINT", "PSD2LIVE_MCP_TOKEN", "SEETHROUGH_PYTHON", "SEETHROUGH_REPO"):
         monkeypatch.delenv(name, raising=False)
@@ -269,11 +270,11 @@ def test_studio_shell(panel):
                 assert fields.get("aria-selected") == ("false" if tabs else "true")
                 tabs.append(fields["aria-controls"])
             if tag == "button":
-                if fields.get("id") in {"shutdown", "probePlanner", "discoverMcp"}:
+                if fields.get("id") in {"shutdown", "probePlanner", "probeImage", "discoverMcp"}:
                     assert self.form == "config" and fields.get("type") == "button"
                 submit = fields.get("id") == "run" or (
                     self.form in {"newForm", "config"} and "data-close" not in fields and "aria-pressed" not in fields
-                    and fields.get("id") not in {"shutdown", "probePlanner", "discoverMcp"}
+                    and fields.get("id") not in {"shutdown", "probePlanner", "probeImage", "discoverMcp"}
                 )
                 assert fields.get("type") == ("submit" if submit else "button")
             assert not any(k.startswith("on") or k == "style" for k in fields)
@@ -287,12 +288,17 @@ def test_studio_shell(panel):
             "gridFiles", "seethroughPsd", "baseStatus", "gridStatus", "gridSheets"} <= set(ids)
     assert fields_by_id["discoverMcp"]["type"] == "button"
     assert {"shutdown", "probePlanner", "plannerProbeStatus", "plannerModels", "compatPlanner",
+            "probeImage", "imageProbeStatus", "imageModels", "compatImage",
             "flowBar", "exportPack", "packZip", "bulkDrop", "importMany", "importMatte", "importPlacement"} <= set(ids)
     assert {"nineFlow", "nineSlots", "nineFiles", "importNineSheet", "importNineMany", "nineStatus", "nine"} <= set(ids)
     html = panel.get("/").text
     for name in ("gemini_vertexai", "planner_backend", "planner_base_url", "planner_api_key",
-                 "clear_planner_key", "planner_model", "seethrough_python", "seethrough_repo", "grid_preset"):
+                 "image_backend", "image_base_url", "image_api_key", "image_model",
+                 "image_cooldown_seconds", "clear_image_key", "clear_planner_key", "planner_model", "seethrough_python", "seethrough_repo", "grid_preset"):
         assert f'name="{name}"' in html
+    assert fields_by_id["imageKey"]["type"] == "password"
+    assert fields_by_id["imageKey"]["name"] == "image_api_key"
+    assert {"hidden", "disabled"} <= fields_by_id["compatImage"].keys()
     assert fields_by_id["plannerKey"]["type"] == "password"
     assert fields_by_id["plannerKey"]["name"] == "planner_api_key"
     assert len(set(ids)) == len(ids)
@@ -757,8 +763,10 @@ def test_probe_adapter_options(workspace, monkeypatch):
 
 def test_settings_restart(workspace):
     state = PanelState(workspace)
-    secrets = {key: uuid4().hex for key in ("planner_api_key", "gemini_api_key", "psd2live_token")}
+    secrets = {key: uuid4().hex for key in ("image_api_key", "planner_api_key", "gemini_api_key", "psd2live_token")}
     prefs = dict(planner_backend="openai_compat", planner_base_url="https://example.invalid/v1",
+                 image_backend="gemini_rest", image_base_url="https://images.invalid/v1",
+                 image_model="custom-image", image_cooldown_seconds=17.5,
                  planner_model="custom", gemini_vertexai=True, psd2live_endpoint="http://localhost:9999/mcp")
     public = state.configure(prefs | secrets)
     with pytest.raises(ValueError):
@@ -954,3 +962,149 @@ def test_panel_grid_and_local_split(panel, workspace, scene, monkeypatch):
     redrawn = panel.get(PROJECT + "/state").json()
     assert redrawn["seethrough_base"]["hybrid"]
     assert any("seethrough_layers/" in p["image_path"] for p in redrawn["manifest"]["layers"])
+
+
+def test_image_env(workspace, monkeypatch):
+    secret = uuid4().hex
+    for name, value in dict(BACKEND="gemini_rest", BASE_URL="http://localhost:9010/v1/",
+                            API_KEY=secret, MODEL="custom", COOLDOWN_SECONDS="22.5").items():
+        monkeypatch.setenv("WT_IMAGE_" + name, value)
+    assert PanelState(workspace, load_env=False).config == PanelRuntimeConfig()
+    assert PanelState(workspace).config == PanelRuntimeConfig(
+        image_backend="gemini_rest", image_base_url="http://localhost:9010/v1", image_api_key=secret,
+        image_model="custom", image_cooldown_seconds=22.5)
+    for invalid in ("bad", "nan", "inf", "-1", "301"):
+        monkeypatch.setenv("WT_IMAGE_COOLDOWN_SECONDS", invalid)
+        assert PanelState(workspace).config.image_cooldown_seconds == 15
+
+
+def test_image_config_and_probe(workspace):
+    saved, transient = uuid4().hex, uuid4().hex
+    closed = []
+
+    class Gateway:
+        def __init__(self, cfg):
+            self.cfg = cfg
+
+        def list_models(self):
+            if self.cfg.image_api_key == transient:
+                raise RuntimeError(f"denied {saved} {transient}")
+            return [saved] + [str(i) for i in range(300)]
+
+        def close(self):
+            closed.append(self.cfg.image_api_key)
+
+    state = PanelState(workspace, image_factory=Gateway)
+    with studio(workspace, None, state=state) as api:
+        route = "/api/probe/image"
+        assert api.post(route).json() == dict(backend="gemini", vertexai=False, ok=False,
+                                             models=["gemini-nano-banana-3"], count=1, error="未配置 Gemini API 密钥")
+        cfg = api.post("/api/config", json=dict(image_api_key=" " + saved + " ", gemini_api_key=uuid4().hex,
+                                                gemini_vertexai=True, gemini_image_model="official")).raise_for_status()
+        assert cfg.json()["image_api_key_prefix"] == saved[:6] + "..." and saved not in cfg.text
+        assert api.post(route).json() == dict(backend="gemini", vertexai=True, ok=True,
+                                             models=["official"], count=1, error=None)
+        for bad in (dict(image_model=saved), dict(planner_model=saved[:6] + "..."), dict(clear_image_key=1),
+                    dict(image_base_url="http://remote.invalid/v1"), dict(image_cooldown_seconds=301)):
+            assert api.post("/api/config", json=bad).status_code == 400
+        for bad in (dict(image_model="x"), dict(gemini_api_key=saved), dict(image_base_url="http://remote.invalid")):
+            assert api.post(route, json=bad).status_code == 400
+        overrides = dict(image_backend="gemini_rest", image_base_url="https://images.invalid/v1/")
+        result = api.post(route, json=dict(overrides, image_api_key=" ")).raise_for_status().json()
+        assert result["ok"] and result["count"] == 301 and len(result["models"]) == 300
+        assert result["base_url"] == "https://images.invalid/v1" and result["models"][0] == "[已隐藏]"
+        failed = api.post(route, json=dict(overrides, image_api_key=transient)).raise_for_status().json()
+        assert not failed["ok"] and failed["models"] == [] and failed["count"] == 0
+        assert failed["error"] == "denied [已隐藏] [已隐藏]"
+        assert api.post(route, json=dict(overrides, clear_image_key=True)).json()["ok"]
+        assert closed == [saved, transient, None]
+        assert state.config.image_backend == "gemini" and state.config.image_api_key == saved
+        assert not api.post("/api/config", json=dict(clear_image_key=True)).json()["image_api_key_set"]
+
+
+@pytest.mark.parametrize("backend,adapter", [("openai_images", "OpenAICompatImageAdapter"),
+                                             ("gemini_rest", "GeminiRestImageAdapter")])
+def test_image_gateway_jobs(workspace, monkeypatch, backend, adapter):
+    from wt_live2d.panel import jobs
+
+    key = uuid4().hex
+    requests, options, closed, delays = [], [], [], []
+    source = pose(workspace)
+    data = base64.b64encode(source.read_bytes()).decode()
+
+    def respond(request):
+        assert request.headers["authorization"] == "Bearer " + key
+        requests.append(request.url.path)
+        if request.method == "GET":
+            assert request.url.path == "/v1/models"
+            return httpx.Response(200, json={"data": [{"id": "studio-model"}]})
+        if backend == "openai_images":
+            assert request.url.path == "/v1/images/edits" and b"studio-model" in request.content
+            return httpx.Response(200, json={"data": [{"b64_json": data}]})
+        assert request.url.path == "/v1beta/models/studio-model:generateContent"
+        part = {"inlineData": {"mimeType": "image/png", "data": data}}
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [part]}}]})
+
+    class Gateway(getattr(jobs, adapter)):
+        def __init__(self, url, token, **kwargs):
+            options.append(kwargs)
+            transport = httpx.MockTransport(respond)
+            super().__init__(url, token, http_client=httpx.Client(transport=transport),
+                             clock=lambda: 0, sleeper=delays.append, **kwargs)
+
+        def close(self):
+            self.client.close()
+            closed.append(True)
+
+    monkeypatch.setattr(jobs, adapter, Gateway)
+    state = PanelState(workspace / "projects")
+    with studio(workspace, None, state=state) as api:
+        prefs = dict(image_backend=backend, image_model="studio-model", image_cooldown_seconds=19,
+                     image_base_url="http://localhost:8100/v1", image_api_key=key)
+        public = api.post("/api/config", json=prefs).raise_for_status().json()
+        assert public["image_api_key_set"] and not public["gemini_api_key_set"]
+        raw = (state.root / ".studio_settings.json").read_text(encoding="utf-8")
+        assert key[:6] not in raw and "image_api_key" not in raw and json.loads(raw)["image_cooldown_seconds"] == 19
+        assert api.post("/api/probe/image").raise_for_status().json() == dict(
+            backend=backend, base_url=prefs["image_base_url"], ok=True, count=1, models=["studio-model"], error=None)
+        create(api)
+        upload(api, source)
+        run(api, "split", backend="nb3-grid", layer_ids=["009_brow_l"])
+        assert len(requests) == 2
+        run(api, "run")
+        assert len(requests) > 2 and len(closed) == 3
+        assert options == [dict(min_interval_seconds=0, timeout_seconds=5.0)] + [dict(min_interval_seconds=19)] * 2
+        assert delays and set(delays) == {19}
+
+
+def test_image_gateway_with_google_planning_and_review(workspace, service):
+    images = OfflineClient()
+    reviewer = Reviewer(9)
+    closed = []
+
+    class Google:
+        def plan_json(self, model, prompt, png, schema):
+            assert model == "google-planner"
+            if schema.__name__ == "SplitPlan":
+                return plan
+            return reviewer.plan_json(model, prompt, png, schema)
+
+        def close(self):
+            closed.append("google")
+
+    images.close = lambda: closed.append("image")
+    state = PanelState(workspace / "projects", gemini_factory=lambda cfg: Google(), image_factory=lambda cfg: images)
+    with studio(workspace, None, state=state) as api:
+        create(api)
+        source = pose(workspace)
+        service.png = source.read_bytes()
+        upload(api, source)
+        run(api, "plan")
+        plan = api.get(PROJECT + "/state").json()["plan"]
+        plan["layers_front_to_back"] = plan["layers_front_to_back"][:2]
+        prefs = dict(image_backend="gemini_rest", image_model="rest-image", gemini_planner_model="google-planner",
+                     psd2live_endpoint=service.url, psd2live_token=service.token)
+        api.post("/api/config", json=prefs).raise_for_status()
+        run(api, "run", mode="dynamic", rig=True, qa=True, use_visual_review=True)
+        assert [call[0] for call in images.calls] == ["rest-image"] * 2
+        assert len(reviewer.requests) == 1 and sorted(closed) == ["google", "google", "image"]

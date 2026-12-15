@@ -144,10 +144,10 @@ dialog::backdrop { background: rgb(10 14 20 / 55%); }
 .qa-document pre { height: auto; margin-top: 12px; }
 #preferences { max-height: 88dvh; overflow: auto; }
 #config h3 { padding-top: 14px; border-top: 1px solid var(--line); }
-#compatPlanner { padding: 0; }
-#config, #compatPlanner, #flowBar { grid-template-columns: minmax(0,1fr); }
-#plannerProbeStatus, #flowStatus, #grid figure, #env { overflow-wrap: anywhere; }
-#plannerProbeStatus { flex: 1 1 120px; }
+#compatPlanner, #compatImage { padding: 0; }
+#config, #compatPlanner, #compatImage, #flowBar { grid-template-columns: minmax(0,1fr); }
+#plannerProbeStatus, #imageProbeStatus, #flowStatus, #grid figure, #env { overflow-wrap: anywhere; }
+#plannerProbeStatus, #imageProbeStatus { flex: 1 1 120px; }
 #gridBar { grid-template-columns: minmax(0,1fr); overflow-wrap: anywhere; }
 #gridBar .row { align-items: end; gap: 8px; }
 #gridBar button, #gridBar select { max-width: 100%; white-space: normal; }

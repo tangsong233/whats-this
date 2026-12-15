@@ -213,12 +213,30 @@
       <div class="row"><button type="button" id="probePlanner">探测网关模型</button>
         <small id="plannerProbeStatus" role="status"></small></div>
     </fieldset>
+    <h3>生图与 Flow 网关后端</h3>
+    <label>生图服务<select name="image_backend">
+      <option value="gemini">Google Gemini 官方 NB3</option>
+      <option value="openai_images">OpenAI 兼容图像网关，如 gflow serve</option>
+      <option value="gemini_rest">Gemini REST 图像网关，如 flow2api</option>
+    </select></label>
+    <fieldset id="compatImage" hidden disabled>
+      <label>生图网关地址<input name="image_base_url" type="url" required></label>
+      <label for="imageKey">生图网关密钥（可选）</label>
+      <div class="secret"><input id="imageKey" name="image_api_key" type="password" autocomplete="new-password"><button type="button" aria-pressed="false">显示</button></div>
+      <label><input type="checkbox" name="clear_image_key">清除生图网关密钥</label>
+      <label>生图模型<input name="image_model" list="imageModels" required></label>
+      <datalist id="imageModels"></datalist>
+      <label>冷却时间（秒）<input name="image_cooldown_seconds" type="number" min="0" max="300" step="1" required></label>
+      <small>Flow 建议 15 秒以上。遇 429/403 自动熔断，保留已缓存拼盘。</small>
+      <div class="row"><button type="button" id="probeImage">探测生图网关</button>
+        <small id="imageProbeStatus" role="status"></small></div>
+    </fieldset>
     <h3>Gemini NB3 与 PSD2Live</h3>
     <label><input type="checkbox" name="gemini_vertexai">使用 Vertex AI Express 通道</label>
     <label for="key">Gemini API 密钥</label><div class="secret"><input type="password" id="key" name="gemini_api_key" autocomplete="new-password"><button type="button" aria-pressed="false">显示</button></div>
     <label><input type="checkbox" name="clear_gemini_key">清除 Gemini 密钥</label>
     <label>Gemini 规划模型（仅 Google Gemini 后端）<input name="gemini_planner_model" required></label>
-    <label>图像模型<input name="gemini_image_model" required></label>
+    <label>Gemini 图像模型（仅官方后端）<input name="gemini_image_model" required></label>
     <label>See-through Python 路径<input name="seethrough_python" placeholder="可选，Python 可执行文件"></label>
     <label>See-through 仓库目录<input name="seethrough_repo" placeholder="可选，本地仓库根目录"></label>
     <label>PSD2Live 本机 MCP 地址<input name="psd2live_endpoint" type="url" required></label>

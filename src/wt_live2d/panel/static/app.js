@@ -133,42 +133,54 @@ $('theme').addEventListener('change', () => {
   localStorage.setItem('studio-theme', $('theme').value);
 });
 
-let savedConfig, probeVersion = 0;
-function plannerFields() {
-  const hide = config.planner_backend.value !== 'openai_compat';
-  $('compatPlanner').hidden = $('compatPlanner').disabled = hide;
-  probeVersion++;
-  $('plannerProbeStatus').textContent = '';
-  $('plannerModels').replaceChildren();
-  $('probePlanner').disabled = false;
-}
-config.planner_backend.addEventListener('change', plannerFields);
-for (const field of ['planner_base_url', 'planner_api_key', 'clear_planner_key']) {
-  config[field].addEventListener('input', plannerFields);
-}
-$('preferences').addEventListener('close', plannerFields);
-$('probePlanner').addEventListener('click', async () => {
-  const version = ++probeVersion;
-  const status = $('plannerProbeStatus');
-  $('probePlanner').disabled = true;
-  status.textContent = '探测中…';
-  $('plannerModels').replaceChildren();
-  try {
-    const result = await api('/api/probe/planner', 'POST', {
-      planner_backend: config.planner_backend.value,
-      planner_base_url: config.planner_base_url.value,
-      planner_api_key: config.planner_api_key.value,
-      clear_planner_key: config.clear_planner_key.checked
-    });
-    if (version !== probeVersion) return;
-    if (!result.ok) throw Error(result.error);
-    $('plannerModels').replaceChildren(...result.models.map(model => new Option(model, model)));
-    status.textContent = '可用模型 ' + result.count + (result.count > 300 ? ' · 显示前 300 个' : '');
-  } catch (error) {
-    if (version === probeVersion) status.textContent = error.message;
-  } finally {
-    if (version === probeVersion) $('probePlanner').disabled = false;
+let savedConfig;
+function gatewayFields(kind, fields, button) {
+  const backend = config[kind + '_backend'];
+  const url = config[kind + '_base_url'];
+  const key = config[kind + '_api_key'];
+  const clear = config['clear_' + kind + '_key'];
+  const models = $(kind + 'Models');
+  const status = $(kind + 'ProbeStatus');
+  let probeVersion = 0;
+  function reset() {
+    fields.hidden = fields.disabled = backend.value === 'gemini';
+    probeVersion++;
+    status.textContent = '';
+    models.replaceChildren();
+    button.disabled = false;
   }
+  backend.addEventListener('change', reset);
+  for (const field of [url, key, clear]) field.addEventListener('input', reset);
+  $('preferences').addEventListener('close', reset);
+  button.addEventListener('click', async () => {
+    const version = ++probeVersion;
+    button.disabled = true;
+    status.textContent = '探测中…';
+    models.replaceChildren();
+    try {
+      const result = await api('/api/probe/' + kind, 'POST', {
+        [backend.name]: backend.value, [url.name]: url.value,
+        [key.name]: key.value, [clear.name]: clear.checked
+      });
+      if (version !== probeVersion) return;
+      if (!result.ok) throw Error(result.error);
+      models.replaceChildren(...result.models.map(model => new Option(model, model)));
+      status.textContent = '可用模型 ' + result.count + (result.count > 300 ? ' · 显示前 300 个' : '');
+    } catch (error) {
+      if (version === probeVersion) status.textContent = error.message;
+    } finally {
+      if (version === probeVersion) button.disabled = false;
+    }
+  });
+  return reset;
+}
+const plannerFields = gatewayFields('planner', $('compatPlanner'), $('probePlanner'));
+const imageFields = gatewayFields('image', $('compatImage'), $('probeImage'));
+const imageDefaults = {openai_images: 'nano3', gemini_rest: 'gemini-3.1-flash-image'};
+config.image_backend.addEventListener('change', () => {
+  const model = config.image_model;
+  const next = imageDefaults[config.image_backend.value];
+  if (next && Object.values(imageDefaults).includes(model.value)) model.value = next;
 });
 
 function settings(c, updateMcp = true, mcpOnly = false) {
@@ -183,18 +195,23 @@ function settings(c, updateMcp = true, mcpOnly = false) {
   }
   const compat = c.planner_backend === 'openai_compat';
   const gateway = c.planner_base_url === 'http://127.0.0.1:3425/v1' ? 'Magpie' : '兼容网关';
-  const image = c.gemini_api_key_set;
-  const label = compat ? '规划 ' + gateway + ' · NB3 ' + (image ? '已配' : '未配') :
-    image ? (c.gemini_vertexai ? 'Gemini (Vertex)' : 'Gemini 已配置') : '模型未配置';
-  signal('gemini', label, image);
+  const google = c.gemini_vertexai ? 'Gemini (Vertex)' : 'Gemini';
+  const planner = compat ? gateway : google + (c.gemini_api_key_set ? '' : ' 未配');
+  const image = c.image_backend === 'gemini' ? 'NB3' :
+    c.image_backend === 'openai_images' ? 'OpenAI 图像网关' : 'Gemini REST 图像网关';
+  const ready = c.image_backend !== 'gemini' || c.gemini_api_key_set;
+  signal('gemini', '规划 ' + planner + ' · ' + image + (ready ? ' 已配置' : ' 未配'), ready);
   for (const k of ['planner_backend', 'planner_base_url', 'planner_model',
+    'image_backend', 'image_base_url', 'image_model', 'image_cooldown_seconds',
     'gemini_planner_model', 'gemini_image_model', 'seethrough_python', 'seethrough_repo', 'psd2live_endpoint']) {
     config[k].value = c[k];
   }
   config.gemini_vertexai.checked = c.gemini_vertexai;
   config.clear_planner_key.checked = false;
+  config.clear_image_key.checked = false;
   plannerFields();
-  for (const k of ['gemini_api_key', 'planner_api_key', 'psd2live_token']) {
+  imageFields();
+  for (const k of ['gemini_api_key', 'planner_api_key', 'image_api_key', 'psd2live_token']) {
     config[k].placeholder = c[k + '_prefix'] || (c[k + '_set'] ? '已配置' : '未设置');
   }
   config.clear_gemini_key.checked = config.clear_psd2live_token.checked = false;
@@ -271,6 +288,10 @@ $('config').addEventListener('submit', e => {
   e.preventDefault();
   const data = Object.fromEntries(new FormData(e.target));
   for (const name of ['gemini_vertexai', 'clear_gemini_key', 'clear_psd2live_token']) data[name] = config[name].checked;
+  if (!$('compatImage').disabled) {
+    data.image_cooldown_seconds = config.image_cooldown_seconds.valueAsNumber;
+    data.clear_image_key = config.clear_image_key.checked;
+  }
   if (!$('compatPlanner').disabled) data.clear_planner_key = config.clear_planner_key.checked;
   api('/api/config', 'POST', data).then(c => {
     settings(c);

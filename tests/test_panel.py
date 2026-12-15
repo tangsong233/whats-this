@@ -16,6 +16,7 @@ from PIL import Image
 from psd_tools import PSDImage
 import pytest
 
+from test_grid_and_hybrid import sprite
 from test_psd2live_mcp import service
 from test_qa import Reviewer, pose
 from test_split_pipeline import OfflineClient
@@ -30,7 +31,7 @@ from wt_live2d.rigging import psd2live_mcp
 def isolate_panel_env(monkeypatch):
     for name in ("WT_PLANNER_BACKEND", "WT_PLANNER_BASE_URL", "WT_PLANNER_API_KEY", "WT_PLANNER_MODEL",
                  "GEMINI_API_KEY", "GEMINI_VERTEXAI", "GEMINI_PLANNER_MODEL", "GEMINI_IMAGE_MODEL",
-                 "PSD2LIVE_MCP_ENDPOINT", "PSD2LIVE_MCP_TOKEN"):
+                 "PSD2LIVE_MCP_ENDPOINT", "PSD2LIVE_MCP_TOKEN", "SEETHROUGH_PYTHON", "SEETHROUGH_REPO"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -282,13 +283,15 @@ def test_studio_shell(panel):
                 assert fields["closedby"] == "any" and "aria-modal" not in fields
 
     Elements().feed(panel.get("/").text)
+    assert {"gridBar", "gridPreset", "exportGrid", "gridZip", "importGridMany", "unpackSeethrough",
+            "gridFiles", "seethroughPsd", "baseStatus", "gridStatus", "gridSheets"} <= set(ids)
     assert fields_by_id["discoverMcp"]["type"] == "button"
     assert {"shutdown", "probePlanner", "plannerProbeStatus", "plannerModels", "compatPlanner",
             "flowBar", "exportPack", "packZip", "bulkDrop", "importMany", "importMatte", "importPlacement"} <= set(ids)
     assert {"nineFlow", "nineSlots", "nineFiles", "importNineSheet", "importNineMany", "nineStatus", "nine"} <= set(ids)
     html = panel.get("/").text
     for name in ("gemini_vertexai", "planner_backend", "planner_base_url", "planner_api_key",
-                 "clear_planner_key", "planner_model"):
+                 "clear_planner_key", "planner_model", "seethrough_python", "seethrough_repo", "grid_preset"):
         assert f'name="{name}"' in html
     assert fields_by_id["plannerKey"]["type"] == "password"
     assert fields_by_id["plannerKey"]["name"] == "planner_api_key"
@@ -679,18 +682,25 @@ def test_flow_guards(workspace, monkeypatch):
     with studio(workspace, None, state=state) as api:
         create(api)
         layer = PROJECT + "/layers/import"
-        for route in ("/api/probe/planner", PROJECT + "/prompt-pack", layer, PROJECT + "/nine-view/import"):
+        grid, sheet, unpack = (PROJECT + suffix for suffix in ("/grid-pack", "/grid/import", "/seethrough/unpack"))
+        for route in ("/api/probe/planner", PROJECT + "/prompt-pack", layer, PROJECT + "/nine-view/import",
+                      grid, sheet, unpack):
             request = api.build_request("POST", route)
             del request.headers["X-WT-Panel"]
             assert api.send(request).status_code == 403
             assert api.post(route, headers={"Origin": "https://example.invalid"}).status_code == 403
         state.active = object()
         assert api.post(PROJECT + "/nine-view/import", json={"base64": "eA=="}).status_code == 409
+        assert api.post(grid).status_code == 409
+        assert api.post(sheet, json={"base64": "eA=="}).status_code == 409
+        assert api.post(unpack, content=b"8BPS").status_code == 409
         assert api.post(PROJECT + "/prompt-pack").status_code == 409
         assert api.post(layer, content=b"x", headers={"Content-Type": "image/png"}).status_code == 409
         state.active = None
         monkeypatch.setattr("wt_live2d.panel.server.MB", 1)
+        assert api.post(unpack, content=b"8BPS" + bytes(253)).status_code == 413
         for mime, limit in (("image/png", 32), ("application/json", 44)):
+            assert api.post(sheet, headers={"Content-Type": mime}, content=bytes(limit + 1)).status_code == 413
             assert api.post(layer, headers={"Content-Type": mime}, content=b"x" * (limit + 1)).status_code == 413
 
 
@@ -827,3 +837,120 @@ def test_panel_nine_import(panel, workspace):
     sheet = panel.post(route, json=dict(view="sheet", base64=encoded)).raise_for_status().json()
     assert sheet["complete"] and sheet["sheet_url"] == sheet["saved_url"]
     assert Image.open(BytesIO(panel.get(sheet["sheet_url"]).content)).size == (96, 96)
+
+
+def test_grid_pixel_limit(panel, workspace):
+    from zlib import crc32
+
+    create(panel)
+    upload(panel, pose(workspace))
+    run(panel, "plan")
+    big = bytearray(sprite())
+    big[16:24] = (8001).to_bytes(4, "big") + (8000).to_bytes(4, "big")
+    big[29:33] = crc32(big[12:29]).to_bytes(4, "big")
+    headers = {"Content-Type": "image/png"}
+    pack = panel.post(PROJECT + "/grid-pack", json={"layer_ids": ["009_brow_l"]}).raise_for_status().json()
+    assert panel.post(PROJECT + "/grid/import", params={"sheet_id": pack["sheets"][0]["sheet_id"]},
+                      content=bytes(big), headers=headers).status_code == 413
+
+
+def test_seethrough_settings(workspace, monkeypatch):
+    prefs = dict(seethrough_python="local env/python.exe", seethrough_repo="local repo")
+    for key in prefs:
+        monkeypatch.setenv(key.upper(), "env/" + key)
+        assert getattr(PanelState(workspace).config, key) == "env/" + key
+    with studio(workspace, None, state=PanelState(workspace)) as api:
+        for key in prefs:
+            for char in ("\x00", "\n", "\x1f"):
+                assert api.post("/api/config", json={key: "a" + char + "b"}).status_code == 400
+        api.post("/api/config", json=prefs).raise_for_status()
+    assert PanelState(workspace).config == PanelRuntimeConfig(**prefs)
+    PanelState(workspace).configure(dict.fromkeys(prefs, ""))
+    assert PanelState(workspace).config == PanelRuntimeConfig()
+
+
+def test_panel_grid_hybrid(panel, workspace, scene):
+    from wt_live2d.orchestrator.pipeline import run_refine_pipeline
+
+    create(panel)
+    unpack, grid, sheet = (PROJECT + suffix for suffix in ("/seethrough/unpack", "/grid-pack", "/grid/import"))
+    assert panel.post(unpack, content=b"8BPS").status_code == 400
+    assert panel.post(grid).status_code == 400
+    run_refine_pipeline(scene, workspace)
+    raw = (workspace / "model.psd").read_bytes()
+    source = workspace / "large.png"
+    Image.new("RGB", (100, 40)).save(source)
+    upload(panel, source)
+    for invalid in (b"invalid", b"8BPS", raw):
+        assert panel.post(unpack, content=invalid).status_code == 400
+    with Image.open(workspace / "ref.png") as ref:
+        ref.resize((224, 192)).save(source)
+    upload(panel, source)
+    report = panel.post(unpack, content=raw).raise_for_status().json()
+    root = workspace / "projects/studio"
+    assert not list(root.glob(".wt-*"))
+    state = panel.get(PROJECT + "/state").json()
+    assert state["manifest"]["canvas_width"] == 224 and state["manifest"]["canvas_height"] == 192
+    assert len(state["layers"]) == report["layer_count"] > 0
+    assert state["seethrough_base"] == dict(layer_count=report["layer_count"], hybrid=False)
+    assert panel.post(grid).status_code == 400
+    run(panel, "plan")
+    panel.post(PROJECT + "/prompt-pack").raise_for_status()
+    state = panel.get(PROJECT + "/state").json()
+    assert len(state["layers"]) == 59 and all(p["prompt_chroma"] and p["ref_url"] for p in state["layers"])
+    for bad in ({"unknown": 1}, {"preset": []}, {"layer_ids": [[]]}):
+        assert panel.post(grid, json=bad).status_code == 400
+    pack = panel.post(grid).raise_for_status().json()
+    assert pack["preset"] == "core_face" and pack["nine_view_sheet_prompt"]["prompt"]
+    assert panel.get(pack["zip_url"]).content.startswith(b"PK")
+    sheets = panel.get(PROJECT + "/state").json()["grid_pack"]["sheets"]
+    assert len(sheets) > 1
+    for i, item in enumerate(sheets):
+        assert item["ready_count"] == 0 and item["total_cells"] == len(item["cells"])
+        assert item["ref_url"] == pack["ref_urls"][item["ref_key"]]
+        assert panel.get(item["ref_url"]).content.startswith(b"\x89PNG")
+        png = sprite(item["rows"], item["cols"])
+        if i == 0:
+            data = dict(base64=base64.b64encode(png).decode(), sheet_id=item["sheet_id"])
+            for key in ("sheet_id", "filename", "matte", "preset"):
+                assert panel.post(sheet, json=data | {key: []}).status_code == 400
+            response = panel.post(sheet, json=data)
+        else:
+            response = panel.post(sheet, params={"filename": item["expected_filename"]},
+                                  headers={"Content-Type": "image/png"}, content=png)
+        assert response.raise_for_status().json()["hybrid_merged"]
+    state = panel.get(PROJECT + "/state").json()
+    assert state["seethrough_base"]["hybrid"] and state["split_report"]["backend"] == "hybrid"
+    assert all(s["ready_count"] == s["total_cells"] for s in state["grid_pack"]["sheets"])
+    assert len(state["layers"]) == 59 and state["layers"][0]["prompt_chroma"]
+    assert any("seethrough_layers/" in p["image_path"] for p in state["manifest"]["layers"])
+    run(panel, "refine")
+    assert PSDImage.open(root / "model.psd").size == (224, 192)
+
+
+def test_panel_grid_and_local_split(panel, workspace, scene, monkeypatch):
+    from wt_live2d.orchestrator.pipeline import run_refine_pipeline
+    from wt_live2d.splitters import seethrough_adapter
+
+    create(panel)
+    upload(panel, workspace / "ref.png")
+    run_refine_pipeline(scene, workspace)
+    calls = []
+
+    def local(source, plan, root, **kwargs):
+        calls.append(kwargs)
+        return seethrough_adapter.unpack_seethrough_psd(workspace / "model.psd", source, root, plan)
+
+    monkeypatch.setattr(seethrough_adapter, "run_seethrough_split", local)
+    panel.post("/api/config", json=dict(seethrough_python="py", seethrough_repo="repo")).raise_for_status()
+    run(panel, "split", backend="seethrough")
+    assert calls == [dict(python_exe="py", repo_dir="repo")]
+    run(panel, "split", backend="nb3-grid", grid_preset="essential", layer_ids=["009_brow_l"], force=True)
+    state = panel.get(PROJECT + "/state").json()
+    assert state["grid_pack"]["preset"] == "essential"
+    assert state["seethrough_base"]["hybrid"]
+    assert [p["id"] for p in state["layers"] if p["status"] == "ready"] == ["009_brow_l"]
+    run(panel, "split", backend="nb3", layer_ids=["009_brow_l"])
+    redrawn = panel.get(PROJECT + "/state").json()
+    assert redrawn["seethrough_base"]["hybrid"]
+    assert any("seethrough_layers/" in p["image_path"] for p in redrawn["manifest"]["layers"])

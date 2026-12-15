@@ -267,7 +267,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(state.snapshot(root))
         if method == "POST" and resource in ("source", "psd"):
             return self.upload(root, resource)
-        if method == "POST" and resource in ("prompt-pack", "layers/import", "nine-view/import"):
+        if method == "POST" and resource == "seethrough/unpack":
+            return self.respond(state.unpack_seethrough(root, self.body(256 * MB)))
+        if method == "POST" and resource == "grid-pack":
+            data = self.obj(optional=True)
+            if data.keys() - {"preset", "layer_ids"}:
+                raise ValueError
+            return self.respond(state.export_grid(root, **data))
+        if method == "POST" and resource in ("prompt-pack", "layers/import", "nine-view/import", "grid/import"):
             if resource == "prompt-pack":
                 data = self.obj(optional=True)
                 if data.keys() - {"layer_ids"}:
@@ -275,6 +282,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(state.export_pack(root, layer_ids=data.get("layer_ids")))
             raw, data = self.image_body(url.query)
             try:
+                if resource == "grid/import":
+                    return self.respond(state.import_grid(
+                        root, raw, sheet_id=data.get("sheet_id"), filename=data.get("filename"),
+                        preset=data.get("preset", "core_face"), matte_mode=data.get("matte", "auto")))
                 if resource == "nine-view/import":
                     return self.respond(state.import_nine_view(root, raw, view_key=data.get("view", "auto"),
                                                                filename=data.get("filename")))

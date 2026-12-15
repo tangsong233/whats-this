@@ -85,7 +85,8 @@ def run_refine_pipeline(manifest_path, output_dir, *, enable_edge_refine=True,
 
 def run_split_stage(client, image_path, plan, work_dir, *, backend="nb3", nine_view=False,
                     native_alpha=True, layer_ids=None, force=False, image_model="gemini-nano-banana-3",
-                    strict_fail=False, grid_preset="core_face"):
+                    strict_fail=False, grid_preset="core_face",
+                    seethrough_python=None, seethrough_repo=None):
     from ..splitters.base import write_json
     from ..splitters.nb3_splitter import generate_nine_view_sheet, run_nb3_split
     from ..splitters.seethrough_adapter import run_seethrough_split
@@ -93,7 +94,8 @@ def run_split_stage(client, image_path, plan, work_dir, *, backend="nb3", nine_v
     if backend == "seethrough":
         if layer_ids is not None or not native_alpha:
             raise ValueError("--layers and --chroma-fallback require nb3")
-        report = run_seethrough_split(image_path, plan, work_dir)
+        report = run_seethrough_split(image_path, plan, work_dir, python_exe=seethrough_python,
+                                      repo_dir=seethrough_repo)
     elif backend == "nb3-grid":
         from ..splitters.grid_pack import run_nb3_grid_split
 

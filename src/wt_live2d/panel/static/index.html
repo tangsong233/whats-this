@@ -52,7 +52,12 @@
         </fieldset>
         <fieldset data-for="run split">
           <legend>图层生成</legend>
-          <label data-for="split">后端<select name="backend"><option value="nb3">NB3</option><option value="seethrough">SeeThrough</option></select></label>
+          <label data-for="split">后端<select name="backend"><option value="nb3">NB3</option><option value="nb3-grid">NB3 拼盘（3–6 次省流）</option><option value="seethrough">See-through</option></select></label>
+          <label id="gridBackendPreset" hidden>拼盘档位<select name="grid_preset">
+            <option value="core_face">五官精细·混拼推荐</option>
+            <option value="essential">精简全身·6张</option>
+            <option value="full">全量59层·14张</option>
+          </select></label>
           <label><input name="nine_view" type="checkbox">生成九向参考图</label>
           <label><input name="native_alpha" type="checkbox" checked>原生透明底（关闭用绿幕）</label>
           <label data-for="split"><input name="force" type="checkbox">忽略缓存重新生成</label>
@@ -110,6 +115,28 @@
       <div id="planTable"></div>
     </div></section>
     <section role="tabpanel" id="layers" hidden="until-found"><div class="pane">
+      <section id="gridBar" class="stack" aria-labelledby="gridTitle">
+        <div class="row">
+          <h3 id="gridTitle">拼盘网格与底稿混拼</h3>
+          <small id="baseStatus" role="status"></small>
+        </div>
+        <div class="row">
+          <label>省流推荐<select id="gridPreset">
+            <option value="core_face">五官精细·混拼推荐</option>
+            <option value="essential">精简全身·6张</option>
+            <option value="full">全量59层·14张</option>
+          </select></label>
+          <button type="button" id="exportGrid">导出拼盘包</button>
+          <a id="gridZip" class="link" download hidden>下载拼盘包 (.zip)</a>
+          <button type="button" id="importGridMany">批量导入拼盘图</button>
+          <button type="button" id="unpackSeethrough">导入 See-through 底稿 PSD</button>
+          <input id="gridFiles" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
+          <input id="seethroughPsd" type="file" accept=".psd" hidden>
+        </div>
+        <small>上传原画后可先导入底稿。生成规划后导出拼盘包，把整张结果拖到对应卡片自动切片，批量导入时请沿用包内文件名。</small>
+        <small id="gridStatus" role="status"></small>
+        <div id="gridSheets"></div>
+      </section>
       <section id="flowBar" class="stack" aria-labelledby="flowTitle">
         <h3 id="flowTitle">Flow / 网页端拆件</h3>
         <div class="row">
@@ -192,6 +219,8 @@
     <label><input type="checkbox" name="clear_gemini_key">清除 Gemini 密钥</label>
     <label>Gemini 规划模型（仅 Google Gemini 后端）<input name="gemini_planner_model" required></label>
     <label>图像模型<input name="gemini_image_model" required></label>
+    <label>See-through Python 路径<input name="seethrough_python" placeholder="可选，Python 可执行文件"></label>
+    <label>See-through 仓库目录<input name="seethrough_repo" placeholder="可选，本地仓库根目录"></label>
     <label>PSD2Live 本机 MCP 地址<input name="psd2live_endpoint" type="url" required></label>
     <label for="token">MCP 令牌</label><div class="secret"><input type="password" id="token" name="psd2live_token" autocomplete="new-password"><button type="button" aria-pressed="false">显示</button></div>
     <button id="discoverMcp" type="button">自动读取本机令牌</button>

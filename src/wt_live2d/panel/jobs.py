@@ -15,6 +15,8 @@ from PIL import Image
 from pydantic import Field, field_validator
 
 from ..orchestrator import pipeline
+from ..postprocess.psd_builder import staging_directory
+from ..splitters import grid_pack, seethrough_adapter
 from ..rigging import psd2live_mcp
 from ..rigging.psd2live_mcp import PSD2LiveMCPClient, PSD2LiveError
 from ..schema.project import Contract
@@ -49,6 +51,16 @@ class PanelRuntimeConfig(Contract):
     psd2live_endpoint: str = "http://127.0.0.1:23871/mcp"
     psd2live_token: str | None = Field(default=None, repr=False, exclude=True)
 
+    seethrough_python: str = ""
+    seethrough_repo: str = ""
+
+    @field_validator("seethrough_python", "seethrough_repo")
+    @classmethod
+    def local_path(cls, value):
+        if re.search(r"[\x00-\x1f]", value):
+            raise ValueError("路径不能包含控制字符")
+        return value
+
     @field_validator("planner_base_url")
     @classmethod
     def gateway(cls, value):
@@ -79,7 +91,8 @@ class PanelRuntimeConfig(Contract):
 class Options(Contract):
     mode: Literal["preset", "dynamic"] = "preset"
     intent: str = ""
-    backend: Literal["nb3", "seethrough"] = "nb3"
+    backend: Literal["nb3", "nb3-grid", "seethrough"] = "nb3"
+    grid_preset: Literal["core_face", "essential", "full"] = "core_face"
     layer_ids: list[str] | None = None
     apose: bool = False
     nine_view: bool = False
@@ -178,6 +191,7 @@ class PanelState:
         self.config = PanelRuntimeConfig()
         if load_env:
             env = {
+                "seethrough_python": "SEETHROUGH_PYTHON", "seethrough_repo": "SEETHROUGH_REPO",
                 "planner_api_key": "WT_PLANNER_API_KEY", "gemini_api_key": "GEMINI_API_KEY",
                 "psd2live_token": "PSD2LIVE_MCP_TOKEN", "planner_backend": "WT_PLANNER_BACKEND",
                 "planner_base_url": "WT_PLANNER_BASE_URL", "planner_model": "WT_PLANNER_MODEL",
@@ -336,6 +350,50 @@ class PanelState:
             data = export_prompt_pack(source, plan, root, layer_ids=layer_ids)
             return dict(data, zip_url=self._url(root, data["zip_path"]))
 
+    @staticmethod
+    def _grid_links(pack, url):
+        pack["zip_url"] = url(pack["zip_path"])
+        pack["ref_urls"] = {key: url("grid_pack/" + rel) for key, rel in pack["references"].items()}
+        return pack
+
+    def export_grid(self, root, *, preset="core_face", layer_ids=None) -> dict:
+        with self.lock:
+            source, plan = self._pack_inputs(root)
+            options = Options(grid_preset=preset, layer_ids=layer_ids)
+            pack = grid_pack.export_grid_pack(source, plan, root, preset=options.grid_preset,
+                                              layer_ids=options.layer_ids)
+            return self._grid_links(pack, lambda rel: self._url(root, rel))
+
+    def import_grid(self, root, image_bytes, *, sheet_id=None, filename=None, preset="core_face",
+                    matte_mode="auto") -> dict:
+        with self.lock:
+            source, plan = self._pack_inputs(root)
+            if (any(v is not None and not isinstance(v, str) for v in (sheet_id, filename))
+                    or not isinstance(matte_mode, str)):
+                raise ValueError("拼盘参数无效")
+            return grid_pack.import_grid_sheet_image(
+                image_bytes, source, plan, root, sheet_id=sheet_id, filename=filename,
+                preset=Options(grid_preset=preset).grid_preset, matte_mode=matte_mode)
+
+    def unpack_seethrough(self, root, psd_bytes) -> dict:
+        with self.lock:
+            self.idle()
+            self._check_links(root)
+            source, path = root / "source.png", root / "plan.json"
+            if not source.is_file() or not psd_bytes.startswith(b"8BPS"):
+                raise ValueError("请先上传原画并选择有效的 PSD")
+            plan = SplitPlan.model_validate_json(path.read_bytes()) if path.is_file() else None
+            with staging_directory(root) as stage:
+                psd = stage / "base.psd"
+                psd.write_bytes(psd_bytes)
+                try:
+                    report = seethrough_adapter.unpack_seethrough_psd(psd, source, root, plan=plan)
+                except (EOFError, RuntimeError, OSError) as exc:
+                    if isinstance(exc, OSError) and exc.errno is not None:
+                        raise
+                    raise ValueError("无法解包此 PSD") from exc
+            return dict(report.model_dump(), layer_count=len(report.generated_layers))
+
     def import_layer(self, root, image_bytes, *, part_id=None, filename=None,
                      matte_mode="auto", placement="auto") -> dict:
         with self.lock:
@@ -393,7 +451,19 @@ class PanelState:
         failed = (result["split_report"] or {}).get("failed_layers", {})
         result["layers"] = []
         parts = (result["plan"] or {}).get("layers_front_to_back", [])
-        external = (result["split_report"] or {}).get("backend") == "seethrough"
+        backend = (result["split_report"] or {}).get("backend")
+        external = not result["plan"] and backend == "seethrough"
+        if "seethrough_manifest.json" in files:
+            base = json.loads((root / "seethrough_manifest.json").read_bytes())
+            result["seethrough_base"] = dict(layer_count=len(base["layers"]), hybrid=backend == "hybrid")
+        grid_file = "grid_pack/grid_pack.json"
+        if grid_file in files:
+            grid = json.loads((root / grid_file).read_bytes())
+            result["grid_pack"] = self._grid_links(grid, lambda rel: files.get(rel, {}).get("url"))
+            for sheet in grid["sheets"]:
+                ready = sum(f"layers/{cell['id']}.png" in files for cell in sheet["cells"])
+                sheet.update(ready_count=ready, total_cells=len(sheet["cells"]),
+                             ref_url=grid["ref_urls"].get(sheet["ref_key"]))
         prompts = {}
         source = result["source"]
         if result["plan"] and source:
@@ -596,9 +666,21 @@ class PanelState:
         if action == "split":
             plan = SplitPlan.model_validate_json(plan_path.read_bytes())
             total = len(opt.layer_ids or plan.layers_front_to_back)
-            client = gemini() if opt.backend == "nb3" or opt.nine_view else None
+            client = gemini() if opt.backend != "seethrough" or opt.nine_view else None
+            if opt.backend == "nb3-grid":
+                images.update(grid_preset=opt.grid_preset)
+            elif opt.backend == "seethrough":
+                images.update(seethrough_python=cfg.seethrough_python or None,
+                              seethrough_repo=cfg.seethrough_repo or None)
             split = pipeline.run_split_stage(client, source, plan, root, backend=opt.backend,
                                              layer_ids=opt.layer_ids, force=opt.force, **images)
+            # NB3 writes a fine-only manifest even for a single redraw.
+            if opt.backend == "nb3" and opt.layer_ids and (root / "seethrough_manifest.json").is_file():
+                with Image.open(source) as image:
+                    seethrough_adapter._write_fine_manifest(
+                        root, plan, source, *image.size, seethrough_adapter._fine_files(root, plan))
+                split.backend = "hybrid"
+                write_json(root / "split_report.json", split.model_dump())
             if split.failed_layers:
                 raise RuntimeError(f"拆件失败 · {split.failed_layers}")
             return dict(generated=len(split.generated_layers), cached=len(split.skipped_cached_layers))

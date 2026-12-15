@@ -188,7 +188,9 @@ function settings(c, updateMcp = true, mcpOnly = false) {
     image ? (c.gemini_vertexai ? 'Gemini (Vertex)' : 'Gemini 已配置') : '模型未配置';
   signal('gemini', label, image);
   for (const k of ['planner_backend', 'planner_base_url', 'planner_model',
-    'gemini_planner_model', 'gemini_image_model', 'psd2live_endpoint']) config[k].value = c[k];
+    'gemini_planner_model', 'gemini_image_model', 'seethrough_python', 'seethrough_repo', 'psd2live_endpoint']) {
+    config[k].value = c[k];
+  }
   config.gemini_vertexai.checked = c.gemini_vertexai;
   config.clear_planner_key.checked = false;
   plannerFields();
@@ -302,7 +304,8 @@ function options() {
   }
   $('rigOptions').hidden = !rig;
   $('review').hidden = !qa;
-  controls.native_alpha.disabled = action === 'split' && controls.backend.value === 'seethrough';
+  $('gridBackendPreset').hidden = action !== 'split' || controls.backend.value !== 'nb3-grid';
+  if (action === 'split') controls.native_alpha.disabled = controls.backend.value !== 'nb3';
   const values = id => all('#' + id + ' input:checked').map(item => item.value);
   const data = {};
   for (const field of Array.from($('controls').elements)) {
@@ -324,12 +327,14 @@ function availability() {
   const locked = !current || !!active || uploading;
   for (const id of ['run','drop','choosePsd']) $(id).disabled = locked;
   $('create').disabled = uploading;
-  for (const button of all('#flowBar button, #nineFlow .row button, .import-one')) {
+  $('unpackSeethrough').disabled = locked || !state.source;
+  $('gridPreset').disabled = locked || !state.plan;
+  for (const button of all('#exportGrid, #importGridMany, #gridSheets button, #flowBar button, #nineFlow .row button, .import-one')) {
     button.disabled = locked || !state.plan || !state.source;
   }
   $('save').disabled = locked || !state.plan;
   $('exportPack').textContent = '导出提示词包' + (selected.size ? ' (' + selected.size + ')' : '');
-  $('redraw').disabled = locked || !selected.size || state.split_report?.backend === 'seethrough';
+  $('redraw').disabled = locked || !selected.size || !state.plan;
   $('redraw').textContent = '重绘所选图层' + (selected.size ? ' (' + selected.size + ')' : '');
   $('projects').disabled = uploading || !$('projects').value;
 }
@@ -417,7 +422,9 @@ async function projects(preferred) {
 }
 
 async function switchProject(id) {
-  $('flowStatus').textContent = $('nineStatus').textContent = '';
+  $('gridStatus').textContent = $('flowStatus').textContent = $('nineStatus').textContent = '';
+  $('gridPreset').value = 'core_face';
+  delete $('gridSheets').dataset.pack;
   current = $('projects').value = id;
   localStorage.setItem('studio-project', id);
   selected.clear();
@@ -636,16 +643,24 @@ $('exportPack').addEventListener('click', () => flowTask(async () => {
   $('flowStatus').textContent = '已导出 ' + result.items.length + ' 层 · 在网页端上传对应参考图，复制提示词生成图片。';
 }));
 
-function importImages(list, target, nine = false) {
+function importImages(list, target, kind = 'layer') {
   const images = Array.from(list);
   if (!images.length) return;
   if (target && images.length !== 1) return notice('指定位置请只拖入一张图片', true);
   flowTask(async () => {
-    const status = $(nine ? 'nineStatus' : 'flowStatus');
-    const route = nine ? 'nine-view/import?' : 'layers/import?';
-    const params = new URLSearchParams(nine ? {view: target || 'auto'} :
-      {matte: $('importMatte').value, placement: $('importPlacement').value});
-    if (!nine && target) params.set('part_id', target);
+    const nine = kind === 'nine';
+    const status = $({nine:'nineStatus', grid:'gridStatus', layer:'flowStatus'}[kind]);
+    const route = {nine:'nine-view/import?', grid:'grid/import?', layer:'layers/import?'}[kind];
+    const params = new URLSearchParams();
+    if (nine) params.set('view', target || 'auto');
+    else if (kind === 'grid') {
+      params.set('preset', state.grid_pack?.preset || $('gridPreset').value);
+      if (target) params.set('sheet_id', target);
+    } else {
+      params.set('matte', $('importMatte').value);
+      params.set('placement', $('importPlacement').value);
+      if (target) params.set('part_id', target);
+    }
     const errors = [];
     let done = 0, progress = '';
     for (const file of images) {
@@ -662,14 +677,14 @@ function importImages(list, target, nine = false) {
   });
 }
 
-function chooseImage(key, nine = false) {
-  const picker = $(nine ? 'nineFiles' : 'layerFiles');
+function chooseImage(key, kind = 'layer') {
+  const picker = $(kind + 'Files');
   picker.value = '';
   picker.multiple = !key;
-  picker.onchange = () => importImages(picker.files, key, nine);
+  picker.onchange = () => importImages(picker.files, key, kind);
   picker.click();
 }
-function dropImages(target, key, nine = false) {
+function dropImages(target, key, kind = 'layer') {
   target.addEventListener('dragover', e => {
     e.preventDefault();
     if (!active && !uploading) target.classList.add('over');
@@ -680,24 +695,77 @@ function dropImages(target, key, nine = false) {
   target.addEventListener('drop', e => {
     e.preventDefault();
     target.classList.remove('over');
-    importImages(e.dataTransfer.files, key, nine);
+    importImages(e.dataTransfer.files, key, kind);
   });
 }
 for (const id of ['importMany', 'bulkDrop']) $(id).addEventListener('click', () => chooseImage());
 dropImages($('bulkDrop'));
+
+$('exportGrid').addEventListener('click', () => flowTask(async () => {
+  const pack = await api(path('grid-pack'), 'POST', {preset: $('gridPreset').value});
+  $('gridStatus').textContent = '已导出 ' + pack.sheets.length + ' 张拼盘 · 生成时请保留整张网格和空白格。';
+}));
+$('importGridMany').addEventListener('click', () => chooseImage(null, 'grid'));
+$('unpackSeethrough').addEventListener('click', () => {
+  $('seethroughPsd').value = '';
+  $('seethroughPsd').click();
+});
+$('seethroughPsd').addEventListener('change', e => {
+  const file = e.target.files[0];
+  if (file) flowTask(async () => {
+    await api(path('seethrough/unpack'), 'POST', file);
+    $('gridStatus').textContent = '底稿已导入，可继续补充精细层。';
+  });
+});
+
+function gridCards() {
+  const base = state.seethrough_base, pack = state.grid_pack;
+  $('baseStatus').textContent = !base ? '' : base.hybrid ? '混合模式 · 底稿 + 精细层' :
+    'See-through 底稿已就绪 · ' + base.layer_count + ' 层（已开启自动混拼）';
+  $('gridZip').hidden = !pack?.zip_url;
+  if (pack?.zip_url) $('gridZip').href = pack.zip_url + '&download=1';
+  else $('gridZip').removeAttribute('href');
+  const host = $('gridSheets');
+  host.replaceChildren();
+  if (!pack || !state.plan) return;
+  if (host.dataset.pack !== pack.zip_url) {
+    $('gridPreset').value = pack.preset;
+    host.dataset.pack = pack.zip_url;
+  }
+  function addCard(item, nine = false) {
+    const card = node('figure'), actions = node('div', null, 'card-actions');
+    const kind = nine ? 'nine' : 'grid', key = nine ? 'sheet' : item.sheet_id;
+    const ref = item.ref_url || pack.ref_urls[item.ref_key];
+    const copy = node('button', nine ? '复制词' : '复制拼盘词');
+    const load = node('button', nine ? '导入拼图' : '导入切片');
+    copy.addEventListener('click', () => copyPrompt(item.prompt).catch(handle));
+    load.addEventListener('click', () => chooseImage(key, kind));
+    actions.append(copy);
+    if (ref) actions.append(link({url: ref}, '参考图', false));
+    actions.append(load);
+    card.append(node('strong', nine ? '单次 3×3 九向头转拼盘' : item.title));
+    if (!nine) card.append(node('span', item.ready_count + ' / ' + item.total_cells + ' 层'),
+      node('small', item.cells.map(cell => cell.name).join(' · ')));
+    card.append(node('small', item.expected_filename), actions);
+    dropImages(card, key, kind);
+    host.append(card);
+  }
+  for (const sheet of pack.sheets) addCard(sheet);
+  if (pack.nine_view_sheet_prompt) addCard(pack.nine_view_sheet_prompt, true);
+}
 
 function layerList() {
   const zip = state.prompt_pack?.zip_url;
   $('packZip').hidden = !zip;
   if (zip) $('packZip').href = zip + '&download=1';
   else $('packZip').removeAttribute('href');
-  $('flowBar').hidden = state.split_report?.backend === 'seethrough';
+  $('flowBar').hidden = !state.plan;
   const rows = (state.layers || []).filter(p => matches(p,'layerSearch') &&
     (!$('filter').value || p.status === $('filter').value));
   $('grid').replaceChildren(...rows.map(p => {
     const card = node('figure'), label = node('label'), checkbox = node('input');
     checkbox.type = 'checkbox';
-    checkbox.disabled = state.split_report?.backend === 'seethrough';
+    checkbox.disabled = !state.plan;
     checkbox.checked = selected.has(p.id);
     checkbox.addEventListener('change', () => {
       if (checkbox.checked) selected.add(p.id);
@@ -729,9 +797,9 @@ $('layerSearch').addEventListener('input', layerList);
 $('filter').addEventListener('change', layerList);
 
 const fixed = value => value == null ? '—' : value.toFixed(4);
-$('importNineSheet').addEventListener('click', () => chooseImage('sheet', true));
-$('importNineMany').addEventListener('click', () => chooseImage(null, true));
-dropImages($('nine'), 'sheet', true);
+$('importNineSheet').addEventListener('click', () => chooseImage('sheet', 'nine'));
+$('importNineMany').addEventListener('click', () => chooseImage(null, 'nine'));
+dropImages($('nine'), 'sheet', 'nine');
 
 function nineSlots() {
   const items = state.nine_view_prompts || [];
@@ -743,11 +811,11 @@ function nineSlots() {
     const copy = node('button', '复制词'), load = node('button', '导入', 'import-one');
     copy.title = item.notes;
     copy.addEventListener('click', () => copyPrompt(item.prompt).catch(handle));
-    load.addEventListener('click', () => chooseImage(item.key, true));
+    load.addEventListener('click', () => chooseImage(item.key, 'nine'));
     actions.append(copy, load);
     const status = item.status === 'ready' ? '已导入' : '待导入';
     card.append(node('strong', item.label), node('small', status + ' · ' + item.expected_filename), actions);
-    dropImages(card, item.key, true);
+    dropImages(card, item.key, 'nine');
     return card;
   }));
 }
@@ -795,6 +863,7 @@ function render() {
   for (const id of selected) if (!keys.has(id)) selected.delete(id);
   drawing();
   planList();
+  gridCards();
   layerList();
   reports();
   historyView();

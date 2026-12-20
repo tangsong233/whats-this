@@ -48,6 +48,9 @@ class RigConfig(Contract):
     save_project: bool = True
     render_poses: bool = True
     back_hair_mode: Literal["SIMULATION", "CLASSIC"] = "SIMULATION"
+    mouth_outline: bool = True
+    head_strength: float = Field(default=0.52, ge=0.0, le=1.5)
+    body_strength: float = Field(default=0.53, ge=0.0, le=1.5)
     render_face_closeup: bool = True
     attach_nine_view_grid: bool = True
     pose_target_long_edge: int = Field(default=1024, gt=0)

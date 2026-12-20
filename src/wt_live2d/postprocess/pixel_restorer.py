@@ -41,12 +41,41 @@ def composite(layers, reference):
     return np.rint(np.dstack((rgb, alpha)) * 255).clip(0, 255).astype(np.uint8)
 
 
-def quality(image, reference, *, white_background=False):
+def _rgb_diff(image, reference, white_background):
     def on_white(rgba):
         rgb = rgba[..., :3].astype(np.uint16)
         return (255 - ((255-rgb)*rgba[..., 3:4]+127)//255).astype(np.uint8)
-    diff = (cv2.absdiff(on_white(image), on_white(reference)) if white_background else
+    return (cv2.absdiff(on_white(image), on_white(reference)) if white_background else
             cv2.absdiff(image[..., :3], reference[..., :3]))
+
+
+def layer_error_diagnostics(layers, composite_rgba, reference_rgba, *, white_background=False):
+    diff = _rgb_diff(composite_rgba, reference_rgba, white_background)
+    foreground = reference_rgba[..., 3] > 0
+    owners = np.zeros(foreground.shape, np.int32)
+    stack = sorted((l for l in layers if l.spec.visible and not l.spec.alternative
+                    and l.spec.opacity > 0), key=lambda l: l.spec.z_index)
+    for i, layer in enumerate(stack, 1):
+        owners[layer.rgba[..., 3] >= 128] = i
+    ids = owners[foreground]
+    errors = diff[foreground]
+    peak = errors.max(axis=1)
+    counts = np.bincount(ids, minlength=len(stack) + 1)
+    totals = np.bincount(ids, weights=errors.sum(axis=1), minlength=len(counts))
+    rows = [{"id": layer.spec.id, "name": layer.spec.name, "visible_pixels": int(counts[i]),
+             "mae": float(totals[i] / (3 * counts[i]))}
+            for i, layer in enumerate(stack, 1) if counts[i]]
+    return {
+        "p99_max_channel_diff": float(np.percentile(peak, 99)) if peak.size else 0.0,
+        "pct_pixels_le8": float((peak <= 8).mean() * 100) if peak.size else 0.0,
+        "unassigned_pixels": int(counts[0]),
+        "unassigned_mae": float(totals[0] / (3 * counts[0])) if counts[0] else None,
+        "visible_layers": sorted(rows, key=lambda row: row["mae"], reverse=True),
+    }
+
+
+def quality(image, reference, *, white_background=False):
+    diff = _rgb_diff(image, reference, white_background)
     foreground = reference[..., 3] > 0
     mae = float(diff[foreground].mean()) if foreground.any() else 0.0
     return mae, cv2.convertScaleAbs(diff, alpha=5)

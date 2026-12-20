@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import re
 from pathlib import Path, PureWindowsPath
 
 from PIL import Image
@@ -169,8 +170,118 @@ def _runtime(entry, output):
                 _member(entry.parent, item["Sound"])
 
 
+_SECRET = re.compile(r"(?<!\w)(?=[A-Za-z0-9_-]{16})(AIza|sk-|ghp_|gho_|xoxb-|xoxp-)[A-Za-z0-9_-]+")
+_RUNTIME_JSON = (".model3.json", ".physics3.json", ".cdi3.json", ".exp3.json",
+                 ".motion3.json", ".vtube.json")
+
+
+def _json_files(folder):
+    for path in folder.rglob("*"):
+        if (path.suffix.lower() == ".json" and path.resolve().is_relative_to(folder)
+                and path.is_file()):
+            yield path
+
+
+def _safe_name(path):
+    return _SECRET.sub("[redacted]", path.name)
+
+
+def scan_export_secret_errors(export) -> list[str]:
+    if not export.output_path or not str(export.output_path).strip():
+        return []
+    errors = []
+    try:
+        output = Path(export.output_path).resolve()
+        report = (Path(export.report_json_path).resolve()
+                  if export.report_json_path and str(export.report_json_path).strip() else None)
+        if not output.is_file() and not (report is not None and report.parent == output.parent
+                                         and report.is_file()):
+            return []
+        for path in _json_files(output.parent):
+            try:
+                text = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                errors.append(f"Cannot scan export JSON: {_safe_name(path)}")
+                continue
+            for prefix in sorted(set(_SECRET.findall(text))):
+                errors.append(f"Potential secret ({prefix}) in {_safe_name(path)}")
+    except (OSError, RuntimeError):
+        errors.append("Cannot scan export directory")
+    return errors
+
+
+def _records(value):
+    if isinstance(value, list):
+        yield from (item for item in value if isinstance(item, dict))
+
+
+def _physics_ids(data):
+    for setting in _records(data.get("PhysicsSettings")):
+        for direction, endpoint in (("Input", "Source"), ("Output", "Destination")):
+            for item in _records(setting.get(direction)):
+                ref = item.get(endpoint)
+                if isinstance(ref, dict) and isinstance(ref.get("Id"), str) and ref["Id"]:
+                    yield ref["Id"]
+
+
+def inspect_moc3_runtime_warnings(export, *, skip_placeholder_metadata=False) -> list[str]:
+    if not export.output_path or not str(export.output_path).strip():
+        return []
+    if export.target != "moc3":
+        return []
+    warnings = []
+    try:
+        output = Path(export.output_path).resolve()
+        if not output.is_file():
+            return []
+        moc = output.read_bytes()
+        # A header-only placeholder has no runtime metadata. Still check privacy.
+        placeholder = skip_placeholder_metadata and moc == b"MOC3" + bytes(60)
+        if not placeholder and len(moc) >= 5 and moc[4] not in range(1, 7):
+            warnings.append(f"Unexpected moc3 version byte: {moc[4]}")
+        missing = set()
+        for path in _json_files(output.parent):
+            if not path.name.lower().endswith(_RUNTIME_JSON):
+                continue
+            try:
+                text = path.read_text(encoding="utf-8-sig", errors="replace")
+                if re.search(r"[/\\]+(?:users|home)[/\\]+", text, re.I):
+                    warnings.append(f"Local user path leak in {_safe_name(path)}")
+                if placeholder or not path.name.lower().endswith(".model3.json"):
+                    continue
+                data = _object(path)
+                refs = data.get("FileReferences", {})
+                if not isinstance(refs, dict):
+                    refs = {}
+                if refs.get("Moc") and _member(path.parent, refs["Moc"]) != output:
+                    continue
+                for name in ("EyeBlink", "LipSync"):
+                    if not any(g.get("Name") == name and isinstance(g.get("Ids"), list)
+                               and any(isinstance(i, str) and i.strip() for i in g["Ids"])
+                               for g in _records(data.get("Groups"))):
+                        warnings.append(f"Missing or empty {name} group in {_safe_name(path)}")
+                if refs.get("Physics") and (b"Param" in moc or len(moc) > 64):
+                    physics = _object(_member(path.parent, refs["Physics"]))
+                    missing.update(i for i in _physics_ids(physics) if i.encode() + b"\x00" not in moc)
+            except (OSError, ValueError, RuntimeError):
+                warnings.append(f"Cannot inspect {_safe_name(path)}")
+        if missing:
+            example = _SECRET.sub("[redacted]", min(missing))
+            if "/" in example or "\\" in example:
+                example = "[redacted]"
+            warnings.append(f"Physics IDs missing from moc3: {len(missing)} (example: {example})")
+    except (OSError, RuntimeError):
+        warnings.append("Cannot inspect moc3 export")
+    return warnings
+
+
 def artifact_errors(export):
     """Check files on disk, including references absent from the compiler's file list."""
+    if not export.output_path or not str(export.output_path).strip():
+        return ["Missing export: empty output path"]
+    secrets = scan_export_secret_errors(export)
+    if secrets:
+        return secrets
     try:
         output = Path(export.output_path).resolve()
         folder = output.parent

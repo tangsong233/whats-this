@@ -5,8 +5,10 @@ from PIL import Image
 
 from ..postprocess.edge_cleaner import (clean_face_layer, refine_edges_with_matte,
                                         refine_layer_edges_topology_safe, summarize_edges)
-from ..postprocess.pixel_restorer import Layer, composite, fill_seams, protected, quality, restore_layers
+from ..postprocess.pixel_restorer import (Layer, composite, fill_seams, layer_error_diagnostics,
+                                          protected, quality, restore_layers)
 from ..postprocess.psd_builder import build_layered_psd, staging_directory
+from ..qa.pre_rig_audit import audit_layers_pre_rig
 from ..schema.project import LayerManifest, PostprocessReport
 
 
@@ -120,6 +122,11 @@ def run_refine_pipeline(manifest_path, output_dir, *, enable_edge_refine=True,
     out.mkdir(parents=True, exist_ok=True)
     margin = margin_pixels(reference.shape[:2], canvas_margin)
     psd = out / "model.psd"
+    prefix = "preview_" if not build_psd and psd.exists() else ""
+    diagnostics = layer_error_diagnostics(layers, preview, reference, white_background=rebuild_source)
+    # Preserve the original file set for plain refine and existing PSD previews.
+    audit_dir = out if not prefix and (rebuild_source or any(margin)) else None
+    audit = audit_layers_pre_rig(layers, reference, out_dir=audit_dir)
     if build_psd:
         if reconstruction:
             # The neutral composite excludes the opening. PSD2Live needs the
@@ -146,11 +153,11 @@ def run_refine_pipeline(manifest_path, output_dir, *, enable_edge_refine=True,
             names = {l.spec.name: l.spec.id for l in layers if l.spec.visible and not l.spec.alternative}
             reconstruction["parts"] = names
             reconstruction["regions"] = feature_regions(layers)
-    prefix = "preview_" if not build_psd and psd.exists() else ""
     first, last = out / f"{prefix}heatmap_before.png", out / f"{prefix}heatmap_after.png"
     Image.fromarray(heat_before).save(first)
     Image.fromarray(heat_after).save(last)
     report = PostprocessReport(
+        layer_diagnostics=diagnostics, pre_rig_audit=audit,
         layers=reports, mae_before=before, mae_after=after,
         heatmap_before_path=str(first), heatmap_after_path=str(last),
         edge_removed_pixels=edges, face_clean_stats=faces, seam_fill_pixels=seams,

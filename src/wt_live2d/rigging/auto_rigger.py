@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from ..schema.rig import EditStep, ExportTargetReport, PoseSpec, RigConfig, RigRunReport
-from .export_checks import artifact_errors, normalize_new_motions
+from .export_checks import (artifact_errors, inspect_moc3_runtime_warnings,
+                            normalize_new_motions, scan_export_secret_errors)
 from .psd2live_mcp import PSD2LiveError, PSD2LiveMCPClient, PSD2LiveRigError
 
 
@@ -288,6 +289,13 @@ def export_target_artifact(client, root, target):
     if not all(p.resolve().is_relative_to(folder.resolve()) for p in (output, report)):
         return ExportTargetReport(target=target, output_path=str(output),
                                   errors=["Exporter returned a path outside the target directory"])
+    # Do not copy a contaminated report into warnings or loss_summary.
+    candidate = ExportTargetReport(
+        target=target, output_path=str(output), report_json_path=str(report) if report.is_file() else None,
+    )
+    candidate.errors.extend(scan_export_secret_errors(candidate))
+    if candidate.errors:
+        return candidate
     warnings, errors, summary = parse_export_loss_report(report)
     for path in (output, report):
         if path in previous and path.is_file() and previous[path] == path.stat().st_mtime_ns:
@@ -304,6 +312,8 @@ def export_target_artifact(client, root, target):
         warnings=warnings, errors=errors, loss_summary=summary,
     )
     result.errors.extend(artifact_errors(result))
+    runtime = inspect_moc3_runtime_warnings(result, skip_placeholder_metadata=True)
+    result.warnings = list(dict.fromkeys(result.warnings + runtime))
     return result
 
 
@@ -365,7 +375,8 @@ def run_auto_rig(psd_path, out_dir, *, config: RigConfig | None = None,
         }
         if info and cfg.modifiers == "recommended":
             import_request.update(modifiers="custom", preset=dict(
-                headStrength=0.52, bodyStrength=0.53, featureDisplacement=True, mouthOutline=True,
+                headStrength=cfg.head_strength, bodyStrength=cfg.body_strength,
+                featureDisplacement=True, mouthOutline=cfg.mouth_outline,
                 motionBasic=True, motionSkeleton=True, clothing=True, eyeJelly=True,
                 frontHair="SIMULATION", backHair=cfg.back_hair_mode))
         mcp.call("project_import_psd", import_request, with_request_id=True)

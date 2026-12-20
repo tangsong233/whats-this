@@ -1,5 +1,6 @@
 """Preset mapping adapted from sayaka-aiart/Live2D-Parts-Splitter (MIT)."""
 import json
+import time
 from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
@@ -36,11 +37,20 @@ def preset_part(record):
     return PlannedPart(**record, group=group, role=role)
 
 
-def write_json(path, value):
+def write_json(path, value, *, retries=5, delay_seconds=0.02):
+    if retries < 0 or delay_seconds < 0:
+        raise ValueError("retries and delay_seconds must be nonnegative")
     data = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False)
     temp = path.with_name(f".{uuid4().hex}.tmp")
     try:
         temp.write_text(data + "\n", encoding="utf-8", newline="\n")
-        temp.replace(path)
+        for attempt in range(retries + 1):
+            try:
+                temp.replace(path)
+                break
+            except PermissionError:
+                if attempt == retries:
+                    raise
+                time.sleep(delay_seconds * 2**attempt)
     finally:
         temp.unlink(missing_ok=True)

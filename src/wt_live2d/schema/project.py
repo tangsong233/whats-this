@@ -76,5 +76,7 @@ class PostprocessReport(Contract):
     seam_fill_pixels: dict[str, int] = Field(default_factory=dict)
     canvas_margin_pixels: list[int] = Field(default_factory=list)
     edge_quality: dict = Field(default_factory=dict)
+    layer_diagnostics: dict = Field(default_factory=dict)
+    pre_rig_audit: dict = Field(default_factory=dict)
     reconstruction: dict = Field(default_factory=dict)
     psd_path: str | None

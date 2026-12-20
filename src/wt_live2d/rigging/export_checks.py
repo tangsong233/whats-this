@@ -8,6 +8,8 @@ from pathlib import Path, PureWindowsPath
 
 from PIL import Image
 
+from .moc3_inspector import TABLE_END, inspect_texture_bleed, parse_moc3
+
 from ..postprocess.psd_builder import staging_directory
 
 
@@ -21,8 +23,10 @@ def _object(path):
 def _member(folder, name):
     if not isinstance(name, str) or not name or PureWindowsPath(name).anchor or ":" in name:
         raise ValueError(f"Invalid export member: {name!r}")
+    if ".." in PureWindowsPath(name).parts:
+        raise ValueError(f"Outside export folder: {name}")
     path = (folder / name).resolve()
-    if ".." in PureWindowsPath(name).parts or not path.is_relative_to(folder):
+    if not path.is_relative_to(folder):
         raise ValueError(f"Outside export folder: {name}")
     if not path.is_file() or not path.stat().st_size:
         raise ValueError(f"Missing or empty export member: {name}")
@@ -186,7 +190,7 @@ def _safe_name(path):
     return _SECRET.sub("[redacted]", path.name)
 
 
-def scan_export_secret_errors(export) -> list[str]:
+def scan_export_secret_errors(export, *, export_root=None) -> list[str]:
     if not export.output_path or not str(export.output_path).strip():
         return []
     errors = []
@@ -197,7 +201,7 @@ def scan_export_secret_errors(export) -> list[str]:
         if not output.is_file() and not (report is not None and report.parent == output.parent
                                          and report.is_file()):
             return []
-        for path in _json_files(output.parent):
+        for path in _json_files(export_root or output.parent):
             try:
                 text = path.read_text(encoding="utf-8", errors="ignore")
             except OSError:
@@ -221,10 +225,36 @@ def _physics_ids(data):
             for item in _records(setting.get(direction)):
                 ref = item.get(endpoint)
                 if isinstance(ref, dict) and isinstance(ref.get("Id"), str) and ref["Id"]:
-                    yield ref["Id"]
+                    yield str(ref.get("Target")), ref["Id"]
 
 
-def inspect_moc3_runtime_warnings(export, *, skip_placeholder_metadata=False) -> list[str]:
+def _runtime_references(folder, data, refs, info):
+    params = set(info["parameter_ids"])
+    for group in _records(data.get("Groups")):
+        name = group.get("Name")
+        if name in ("EyeBlink", "LipSync") and isinstance(group.get("Ids"), list):
+            for ident in group["Ids"]:
+                if isinstance(ident, str) and ident and ident not in params:
+                    yield f"{name} parameter ID missing from moc3: {ident}"
+    for item in _records(refs.get("Expressions")):
+        path = _member(folder, item.get("File"))
+        for row in _records(_object(path).get("Parameters")):
+            ident = row.get("Id")
+            if isinstance(ident, str) and ident not in params:
+                yield f"Expression parameter ID missing from moc3 ({_safe_name(path)}): {ident}"
+    textures = _array(refs.get("Textures", []), "Textures")
+    for mesh in info["art_meshes"]:
+        if mesh["texture_no"] >= len(textures):
+            yield f"ArtMesh {mesh['id']} texture_no out of range: {mesh['texture_no']}"
+    for member in textures:
+        texture = _member(folder, member)
+        stats = inspect_texture_bleed(texture)
+        pct = stats["rim_nonblack_pct"]
+        if stats["rim_pixels"] >= 64 and pct < 80:
+            yield f"Texture missing RGB color-bleed on transparent rim ({_safe_name(texture)}: {pct}%)"
+
+
+def inspect_moc3_runtime_warnings(export, *, skip_placeholder_metadata=False, export_root=None) -> list[str]:
     if not export.output_path or not str(export.output_path).strip():
         return []
     if export.target != "moc3":
@@ -237,10 +267,14 @@ def inspect_moc3_runtime_warnings(export, *, skip_placeholder_metadata=False) ->
         moc = output.read_bytes()
         # A header-only placeholder has no runtime metadata. Still check privacy.
         placeholder = skip_placeholder_metadata and moc == b"MOC3" + bytes(60)
-        if not placeholder and len(moc) >= 5 and moc[4] not in range(1, 7):
+        info = parse_moc3(moc)
+        structured = bool(info["counts"])
+        if len(moc) >= TABLE_END:
+            warnings.extend(info["errors"] + info["warnings"])
+        elif not placeholder and len(moc) >= 5 and moc[4] not in range(1, 7):
             warnings.append(f"Unexpected moc3 version byte: {moc[4]}")
         missing = set()
-        for path in _json_files(output.parent):
+        for path in _json_files(export_root or output.parent):
             if not path.name.lower().endswith(_RUNTIME_JSON):
                 continue
             try:
@@ -260,9 +294,19 @@ def inspect_moc3_runtime_warnings(export, *, skip_placeholder_metadata=False) ->
                                and any(isinstance(i, str) and i.strip() for i in g["Ids"])
                                for g in _records(data.get("Groups"))):
                         warnings.append(f"Missing or empty {name} group in {_safe_name(path)}")
+                if structured and info["counts"]:
+                    warnings.extend(_runtime_references(path.parent, data, refs, info))
                 if refs.get("Physics") and (b"Param" in moc or len(moc) > 64):
                     physics = _object(_member(path.parent, refs["Physics"]))
-                    missing.update(i for i in _physics_ids(physics) if i.encode() + b"\x00" not in moc)
+                    params, parts = set(info["parameter_ids"]), set(info["part_ids"])
+                    by_target = {"Part": parts, "Parameter": params}
+                    all_ids = params | parts
+                    for target, ident in _physics_ids(physics):
+                        if structured:
+                            if ident not in by_target.get(target, all_ids):
+                                missing.add(ident)
+                        elif ident.encode() + b"\x00" not in moc:
+                            missing.add(ident)
             except (OSError, ValueError, RuntimeError):
                 warnings.append(f"Cannot inspect {_safe_name(path)}")
         if missing:
@@ -272,14 +316,14 @@ def inspect_moc3_runtime_warnings(export, *, skip_placeholder_metadata=False) ->
             warnings.append(f"Physics IDs missing from moc3: {len(missing)} (example: {example})")
     except (OSError, RuntimeError):
         warnings.append("Cannot inspect moc3 export")
-    return warnings
+    return [_SECRET.sub("[redacted]", warning) for warning in warnings]
 
 
-def artifact_errors(export):
+def artifact_errors(export, *, model_entry=None):
     """Check files on disk, including references absent from the compiler's file list."""
     if not export.output_path or not str(export.output_path).strip():
         return ["Missing export: empty output path"]
-    secrets = scan_export_secret_errors(export)
+    secrets = scan_export_secret_errors(export, export_root=model_entry.parent if model_entry else None)
     if secrets:
         return secrets
     try:
@@ -307,6 +351,10 @@ def artifact_errors(export):
                 return ["Export report does not list the model"]
         if export.target == "moc3":
             entries = [p for p in members if p.name.lower().endswith(".model3.json")]
+            if model_entry is not None:
+                if not output.is_relative_to(model_entry.parent):
+                    return ["Moc outside model directory"]
+                entries = [_member(model_entry.parent, model_entry.name)]
             if not entries:
                 entries = [_member(folder, output.stem + ".model3.json")]
             for entry in entries:

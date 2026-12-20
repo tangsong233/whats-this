@@ -158,6 +158,14 @@ def _audit_motion(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="wt-live2d", description="Live2D split and refinement")
     commands = parser.add_subparsers(required=True, dest="command")
+    package = commands.add_parser("package-vts", help="Build a VTube Studio runtime bundle")
+    package.add_argument("--moc-dir", type=Path, required=True)
+    package.add_argument("--out", type=Path, required=True)
+    package.add_argument("--name")
+    package.add_argument("--mode", choices=("face", "mouse"), default="face")
+    package.add_argument("--reference", type=Path)
+    package.add_argument("--no-bleed", action="store_true")
+    package.add_argument("--pack-zip", action="store_true")
     motion = commands.add_parser("audit-motion", help="audit a sampled mesh or contact trace")
     trace = motion.add_mutually_exclusive_group(required=True)
     trace.add_argument("--mesh-trace")
@@ -276,13 +284,21 @@ def main(argv=None):
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
-        if exc.code == 2 and argv[:1] == ["audit-motion"]:
+        if exc.code == 2 and argv[:1] in (["audit-motion"], ["package-vts"]):
             return 1
         raise
     if args.command in ("run", "rig"):
         args.qa = args.qa or args.qa_visual_review
     reviewer = None
     try:
+        if args.command == "package-vts":
+            from .rigging.vts_packager import package_vts_bundle
+            report = package_vts_bundle(
+                args.moc_dir, args.out, model_name=args.name, mode=args.mode,
+                reference_image=args.reference, bleed_textures=not args.no_bleed, pack_zip=args.pack_zip,
+            )
+            print(json.dumps({k: report[k] for k in ("model_dir", "mode", "zip_path", "warnings")}))
+            return 0
         if args.command == "audit-motion":
             return _audit_motion(args)
         if ((args.command == "qa" and args.visual_review)

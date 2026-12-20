@@ -24,8 +24,36 @@ def bilateral_ratio(metrics):
     return max(left, right) / max(min(left, right), 1e-3)
 
 
+def _load_closeups(paths, viewport, count, source, regions):
+    """Use a complete, consistently sized pose set or fall back to the full frames."""
+    if (not paths or len(paths) != count or not isinstance(viewport, (tuple, list))
+            or len(viewport) != 4 or any(type(v) is not int for v in viewport)):
+        return None
+    x, y, w, h = viewport
+    if not (0 <= x < x+w <= source.width and 0 <= y < y+h <= source.height):
+        return None
+    local = {}
+    for key in ("face", "eye", "mouth"):
+        left, top, right, bottom = regions[key]
+        if not (x <= left < right <= x+w and y <= top < bottom <= y+h):
+            return None
+        local[key] = (left-x, top-y, right-x, bottom-y)
+    frames = []
+    try:
+        for path in paths:
+            with Image.open(path) as im:
+                if frames and im.size != frames[0].size:
+                    return None
+                frames.append(_white(im))
+    except (OSError, ValueError):
+        return None
+    return frames, source.crop((x, y, x+w, y+h)), local
+
+
 def inspect_details(metrics, regions, reference_path, destination,
-                    max_bilateral_asymmetry_ratio: float | None = None):
+                    max_bilateral_asymmetry_ratio: float | None = None,
+                    closeup_paths: list[str] | None = None,
+                    closeup_viewport: tuple[int, int, int, int] | list[int] | None = None):
     """Use equal coordinate windows; never re-register or recolour the rendered face."""
     if not regions:
         return
@@ -45,8 +73,13 @@ def inspect_details(metrics, regions, reference_path, destination,
         return
     with Image.open(reference_path) as im:
         source = _white(im)
-    with Image.open(neutral.image_path) as im:
-        base = _white(im)
+    closeups = _load_closeups(closeup_paths, closeup_viewport, len(metrics), source, regions)
+    if closeups:
+        frames, source, regions = closeups
+        base = frames[metrics.index(neutral)]
+    else:
+        with Image.open(neutral.image_path) as im:
+            base = _white(im)
     resized = source.resize(base.size, Image.Resampling.LANCZOS)
     windows = {k: _box(v, source.size, base.size) for k, v in regions.items()}
 
@@ -69,8 +102,11 @@ def inspect_details(metrics, regions, reference_path, destination,
     sheet = Image.new("RGB", (tile*3, (tile+28)*((len(metrics)+2)//3)), "#222831")
     draw = ImageDraw.Draw(sheet)
     for i, m in enumerate(metrics):
-        with Image.open(m.image_path) as im:
-            image = _white(im).resize(base.size, Image.Resampling.LANCZOS)
+        if closeups:
+            image = frames[i]
+        else:
+            with Image.open(m.image_path) as im:
+                image = _white(im).resize(base.size, Image.Resampling.LANCZOS)
         for key in ("face", "eye", "mouth"):
             m.region_change[key] = distance(image, base, key)
         key = {"blink": "eye", "smile_open": "mouth"}.get(m.pose_name, "face")
@@ -78,7 +114,7 @@ def inspect_details(metrics, regions, reference_path, destination,
                            "angle_y_up", "angle_y_down", "angle_z_tilt") and m.region_change[key] < 2:
             m.failures.append(f"Insufficient {key} motion")
         m.passed = not m.failures
-        thumb = ImageOps.contain(image.crop(face), (tile-4, tile-4), Image.Resampling.LANCZOS)
+        thumb = ImageOps.contain(image if closeups else image.crop(face), (tile-4, tile-4), Image.Resampling.LANCZOS)
         left, top = (i % 3)*tile, (i//3)*(tile+28)
         sheet.paste(thumb, (left+(tile-thumb.width)//2, top+(tile-thumb.height)//2))
         draw.text((left+8, top+tile), m.pose_name, fill="#b8ead4" if m.passed else "#ff9696")

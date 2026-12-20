@@ -17,6 +17,7 @@ class QAConfig(Contract):
     use_visual_review: bool = False
     reviewer_model: str = "gemini-4-neon"
     pose_target_long_edge: int = Field(default=1024, gt=0)
+    max_stray_speck_pixels: int = Field(default=64, ge=0)
     max_motion_hole_increase_ratio: float = Field(default=0.002, ge=0, le=1)
     max_bilateral_asymmetry_ratio: float = Field(default=2.5, ge=1.0)
     bypass_gates: list[str] = Field(default_factory=list)
@@ -45,6 +46,8 @@ class PoseMetric(Contract):
     passed: bool
     failures: list[str] = []
     motion_hole_delta: float = 0.0
+    stray_speck_count: int = 0
+    stray_speck_pixels: int = 0
     bypassed_gates: list[str] = Field(default_factory=list)
 
 

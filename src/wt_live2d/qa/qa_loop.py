@@ -123,6 +123,17 @@ def run_qa_loop(out_dir, *, config: QAConfig | None = None, render_paths=None,
     if render_paths is None and rig_report:
         render_paths = rig_report.render_paths
     paths = [str(p) for p in render_paths or []]
+    initial_paths = paths
+
+    def detail_options(index, metrics):
+        options = {"max_bilateral_asymmetry_ratio": cfg.max_bilateral_asymmetry_ratio}
+        if (index == 1 and initial_paths == rig_report.render_paths
+                and len(rig_report.face_render_paths) == len(metrics)
+                and len(rig_report.face_viewport) == 4):
+            options.update(closeup_paths=rig_report.face_render_paths,
+                           closeup_viewport=rig_report.face_viewport)
+        return options
+
     defaults = [p.name for p in DEFAULT_QA_POSES]
     names = pose_names
     if names is None and (len(paths) == len(defaults) or (rig_report and len(paths) == 1)):
@@ -157,9 +168,10 @@ def run_qa_loop(out_dir, *, config: QAConfig | None = None, render_paths=None,
             if rig_report and rig_report.regions:
                 inspect_details(metrics, rig_report.regions, reference_image_path,
                                 root / "qa_detail_sheet.png",
-                                max_bilateral_asymmetry_ratio=cfg.max_bilateral_asymmetry_ratio)
+                                **detail_options(index, metrics))
             bypassed = apply_soft_gate_bypasses(metrics, cfg)
             diagnostics = {
+                "max_stray_speck_pixels": max((m.stray_speck_pixels for m in metrics), default=0),
                 "max_motion_hole_delta": max((m.motion_hole_delta for m in metrics), default=0.0),
                 "bilateral_asymmetry_ratio": bilateral_ratio(metrics),
             }
@@ -230,13 +242,15 @@ def run_qa_loop(out_dir, *, config: QAConfig | None = None, render_paths=None,
         if rig_report and rig_report.regions:
             inspect_details([m.model_copy(deep=True) for m in final.pose_metrics], rig_report.regions,
                             reference_image_path, root / "qa_detail_sheet.png",
-                            max_bilateral_asymmetry_ratio=cfg.max_bilateral_asymmetry_ratio)
+                            **detail_options(final.round_index, final.pose_metrics))
     if final.round_index > 1 and not uncertain:
         if save_project_path or reexport_targets:
             _publish(mcp_client, root, save_project_path, reexport_targets, exports, final, cfg)
         if rig_report:
             rig_report.exports = exports
             rig_report.render_paths = final.render_paths
+            rig_report.face_render_paths = []
+            rig_report.face_viewport = []
             rig_report.final_state = mcp_client.state
     passed = final.passed and not uncertain
     summary = f"QA {'PASS' if passed else 'FAIL'} after {len(records)} round(s)"

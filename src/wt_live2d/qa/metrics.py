@@ -13,7 +13,7 @@ from PIL import Image, ImageDraw
 from ..schema.qa import PoseMetric, QAConfig, QAReport
 
 
-SOFT_GATE_PREFIXES = ("neutral_mae", "border_clip", "region_drift", "bilateral_asymmetry")
+SOFT_GATE_PREFIXES = ("neutral_mae", "border_clip", "region_drift", "bilateral_asymmetry", "stray_specks")
 HARD_GATE_PREFIXES = ("unreadable_png", "blank_opaque_frame", "alpha_ratio", "interior_hole",
                       "motion_hole_tear", "missing_neutral", "insufficient_motion", "export_error",
                       "no_renders")
@@ -114,6 +114,18 @@ def _reference_content(reference):
     return opaque
 
 
+def measure_stray_specks(rgba: np.ndarray, *, alpha_threshold: int = 16,
+                         max_speck_area: int = 12) -> tuple[int, int]:
+    mask = (rgba[..., 3] > alpha_threshold).astype(np.uint8)
+    n, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    if n <= 2 or areas.max() < 200:
+        return 0, 0
+    small = areas <= max_speck_area
+    small[areas.argmax()] = False
+    return int(small.sum()), int(areas[small].sum())
+
+
 def _measure(metric, frame, cfg, content=None):
     pixels = np.asarray(frame)
     alpha = pixels[:, :, 3]
@@ -126,6 +138,10 @@ def _measure(metric, frame, cfg, content=None):
         if np.sqrt(pixels[:, :, :3].var(axis=(0, 1)).mean()) < 1:
             metric.failures.append("blank opaque frame")
         return
+    metric.stray_speck_count, metric.stray_speck_pixels = measure_stray_specks(pixels)
+    if metric.stray_speck_pixels > cfg.max_stray_speck_pixels:
+        metric.failures.append(
+            f"stray_specks: {metric.stray_speck_count} specks ({metric.stray_speck_pixels} px)")
     if metric.alpha_ratio < cfg.min_alpha_ratio:
         metric.failures.append("alpha_ratio below minimum")
     count, labels = cv2.connectedComponents((~fg).astype(np.uint8))
@@ -338,17 +354,18 @@ def write_qa_html_report(report: QAReport, output_path, *, reference_image_path=
     for record in report.rounds:
         status = "PASS" if record.passed else "FAIL"
         parts.append(f"<h2>Round {escape(str(record.round_index))} / {status}</h2>"
-                     "<table><tr><th>Pose<th>Alpha<th>Holes<th>Clip<th>MAE<th>Result</tr>")
+                     "<table><tr><th>Pose<th>Alpha<th>Holes<th>Clip<th>MAE<th>Specks (px)<th>Result</tr>")
         for m in record.pose_metrics:
             values = [m.pose_name, f"{m.alpha_ratio:.2%}", f"{m.interior_hole_ratio:.2%}",
-                      f"{m.border_clip_ratio:.2%}", str(m.neutral_mae), ", ".join(m.failures) or "PASS"]
+                      f"{m.border_clip_ratio:.2%}", str(m.neutral_mae),
+                      f"{m.stray_speck_count} ({m.stray_speck_pixels})", ", ".join(m.failures) or "PASS"]
             parts.append("<tr>" + "".join(f"<td>{escape(v)}</td>" for v in values) + "</tr>")
         for m in record.pose_metrics:
             if m.region_mae or m.region_change:
                 values = m.region_mae or m.region_change
                 label = "source MAE" if m.region_mae else "motion vs neutral"
                 text = ", ".join(f"{key} {value:.2f}" for key, value in values.items())
-                parts.append(f"<tr><td>{escape(m.pose_name)}<td colspan=5>{label} / {escape(text)}</tr>")
+                parts.append(f"<tr><td>{escape(m.pose_name)}<td colspan=6>{label} / {escape(text)}</tr>")
         details = record.model_dump_json(indent=2, exclude={"pose_metrics"})
         parts.append(f"</table><pre>{escape(details)}</pre>")
     output.write_text("\n".join(parts + ["</html>", ""]), encoding="utf-8", newline="\n")

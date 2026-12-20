@@ -167,6 +167,21 @@ def face_viewport_rect(regions: dict, canvas_size: tuple[int, int]) -> tuple[int
     return left, top, min(w, x1+px)-left, min(h, y1+py)-top
 
 
+def _canvas_size(project):
+    canvas = project.get("canvas") or project
+    if isinstance(canvas, (list, tuple)) and len(canvas) == 2:
+        width, height = canvas
+    elif isinstance(canvas, dict):
+        width = canvas.get("width", project.get("canvas_width"))
+        height = canvas.get("height", project.get("canvas_height"))
+    else:
+        width = project.get("canvas_width")
+        height = project.get("canvas_height")
+    if not width or not height:
+        raise PSD2LiveError("workspace_inspect: missing canvas dimensions")
+    return width, height
+
+
 def render_qa_poses(client, config, folder, project=None, *, viewport_rect=None, filename_prefix="poses"):
     if not filename_prefix or any(c in filename_prefix for c in "/\\:"):
         raise ValueError("Invalid filename prefix")
@@ -179,17 +194,7 @@ def render_qa_poses(client, config, folder, project=None, *, viewport_rect=None,
         if project is None:
             inspected = client.inspect().data
             project = {**client.overview().data, **inspected, **inspected.get("project", {})}
-        canvas = project.get("canvas") or project
-        if isinstance(canvas, (list, tuple)) and len(canvas) == 2:
-            width, height = canvas
-        elif isinstance(canvas, dict):
-            width = canvas.get("width", project.get("canvas_width"))
-            height = canvas.get("height", project.get("canvas_height"))
-        else:
-            width = project.get("canvas_width")
-            height = project.get("canvas_height")
-        if not width or not height:
-            raise PSD2LiveError("workspace_inspect: missing canvas dimensions")
+        width, height = _canvas_size(project)
     # view_render_poses is a pure read: it takes no project_id or state.
     request = {
         "viewport": {"mode": "canvas_rect", "left": left, "top": top, "width": width, "height": height},
@@ -362,7 +367,7 @@ def run_auto_rig(psd_path, out_dir, *, config: RigConfig | None = None,
             import_request.update(modifiers="custom", preset=dict(
                 headStrength=0.52, bodyStrength=0.53, featureDisplacement=True, mouthOutline=True,
                 motionBasic=True, motionSkeleton=True, clothing=True, eyeJelly=True,
-                frontHair="SIMULATION", backHair="CLASSIC"))
+                frontHair="SIMULATION", backHair=cfg.back_hair_mode))
         mcp.call("project_import_psd", import_request, with_request_id=True)
         inspected = mcp.inspect().data
         overview = mcp.overview().data
@@ -395,6 +400,16 @@ def run_auto_rig(psd_path, out_dir, *, config: RigConfig | None = None,
             if cfg.render_poses:
                 render_cfg = cfg.model_copy(update={"pose_target_long_edge": 4096}) if info else cfg
                 report.render_paths = render_qa_poses(mcp, render_cfg, root / "renders", project)
+            if cfg.render_poses and info and cfg.render_face_closeup:
+                face_rect = face_viewport_rect(info["regions"], _canvas_size(project))
+                if face_rect:
+                    render_cfg_face = cfg.model_copy(update={
+                        "pose_target_long_edge": min(2048, max(1024, cfg.pose_target_long_edge))
+                    })
+                    report.face_render_paths = render_qa_poses(
+                        mcp, render_cfg_face, root / "renders", project,
+                        viewport_rect=face_rect, filename_prefix="face_poses")
+                    report.face_viewport = list(face_rect)
             if cfg.save_project:
                 report.project_file_path = str(save_project(mcp, root / "model.psd2live"))
             for target in cfg.export_targets:

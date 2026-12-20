@@ -47,6 +47,8 @@ class RigConfig(Contract):
     export_targets: list[ExportTarget] = ["cmo3", "moc3"]
     save_project: bool = True
     render_poses: bool = True
+    back_hair_mode: Literal["SIMULATION", "CLASSIC"] = "SIMULATION"
+    render_face_closeup: bool = True
     attach_nine_view_grid: bool = True
     pose_target_long_edge: int = Field(default=1024, gt=0)
     timeout_seconds: float = Field(default=30.0, gt=0)
@@ -66,6 +68,8 @@ class RigRunReport(Contract):
     nine_view_attached: bool = False
     applied_presets: list[str] = []
     render_paths: list[str] = []
+    face_render_paths: list[str] = Field(default_factory=list)
+    face_viewport: list[int] = Field(default_factory=list)
     exports: list[ExportTargetReport] = []
     workspace_quality: dict[str, Any] = {}
     rolled_back: bool = False

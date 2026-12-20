@@ -3,6 +3,41 @@ import cv2
 import numpy as np
 
 
+FINE_PARTS = ("lash_", "brow_", "hairpins", "eye_hl_", "mouth_", "blush", "ear_",
+              "hat", "back_acc", "iris_", "sclera_", "nose", "ahoge")
+
+
+def _remove_specks(target, mask, limit, relative, min_main_area):
+    """Remove whole islands in-place from either an ownership mask or an RGBA copy."""
+    empty = {"removed_components": 0, "removed_pixels": 0}
+    x, y, w, h = cv2.boundingRect(mask.astype(np.uint8))
+    if w * h < max(1, min_main_area):
+        return empty
+    roi = np.s_[y:y+h, x:x+w]
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask[roi].astype(np.uint8), connectivity=8)
+    if n <= 2:
+        return empty
+    areas = stats[:, cv2.CC_STAT_AREA]
+    main = 1 + areas[1:].argmax()
+    if areas[main] < min_main_area:
+        return empty
+    remove = (areas <= limit) & (areas < areas[main] * relative)
+    remove[[0, main]] = False
+    if remove.any():
+        target[roi][remove[labels]] = 0
+    return {"removed_components": int(remove.sum()), "removed_pixels": int(areas[remove].sum())}
+
+
+def prune_isolated_specks(rgba: np.ndarray, *, min_area: int = 16, max_rel_area: float = .002,
+                          alpha_threshold: int = 16, max_area: int | None = None,
+                          min_main_area: int = 0) -> tuple[np.ndarray, dict]:
+    """Keep islands meeting either the absolute or relative size threshold."""
+    out = rgba.copy()
+    limit = min_area - 1 if max_area is None else max_area
+    stats = _remove_specks(out, rgba[..., 3] > alpha_threshold, limit, max_rel_area, min_main_area)
+    return out, stats
+
+
 def ellipse(radius):
     size = radius * 2 + 1
     return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
@@ -30,6 +65,12 @@ def refine_edges_with_matte(layers, reference_rgba, ramp=48, core_erosion=3):
         trim = (alpha > matte) & ~core & (not layer.spec.alternative)
         counts[layer.spec.id] = int(trim.sum())
         alpha[trim] = matte[trim]
+        spec = layer.spec
+        key = spec.id.lstrip("0123456789_")
+        if (spec.visible and not spec.alternative and spec.blend_mode == "normal"
+                and spec.role not in ("shadow", "highlight") and not key.startswith(FINE_PARTS)):
+            removed = _remove_specks(layer.rgba, alpha > 16, 60, .002, 4000)
+            counts[spec.id] += removed["removed_pixels"]
     return counts
 
 

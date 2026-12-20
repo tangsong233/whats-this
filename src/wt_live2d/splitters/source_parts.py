@@ -2,7 +2,8 @@
 import cv2
 import numpy as np
 
-from ..postprocess.edge_cleaner import (refine_layer_edges_topology_safe, solve_reference_matte,
+from ..postprocess.edge_cleaner import (FINE_PARTS, _remove_specks, prune_isolated_specks,
+                                        refine_layer_edges_topology_safe, solve_reference_matte,
                                         summarize_edges)
 from ..postprocess.pixel_restorer import Layer
 
@@ -174,6 +175,13 @@ def rebuild_parts(layers, ref):
         mask = masks["back_acc"]
         if mask.any() and np.count_nonzero(mask & masks["hat"]) > .90 * mask.sum():
             masks.pop("back_acc")
+    # Release stray claims before filling gaps so nearby artwork can reclaim them.
+    speck_components = speck_pixels = 0
+    for key, mask in masks.items():
+        if not key.startswith(FINE_PARTS):
+            removed = _remove_specks(mask, mask, 80, .002, 4000)
+            speck_components += removed["removed_components"]
+            speck_pixels += removed["removed_pixels"]
     owner = np.zeros(fg.shape, np.int32)
     for i, layer in enumerate(chosen, 1):
         key = _key(layer)
@@ -380,6 +388,13 @@ def rebuild_parts(layers, ref):
         # Keep the reference contour and all hidden overlap immutable.
         refined, info = refine_layer_edges_topology_safe(tile, editable=editable)
         tile[:] = refined
+        if not k.startswith(FINE_PARTS):
+            cleaned, removed = prune_isolated_specks(
+                tile, min_area=64, max_rel_area=.001, alpha_threshold=16, min_main_area=4000)
+            tile[:] = cleaned
+            del cleaned
+            speck_components += removed["removed_components"]
+            speck_pixels += removed["removed_pixels"]
         edge_stats[layer.spec.id] = info
         backing[area] |= tile[..., 3] == 255
         semi_layers += int(np.any((tile[..., 3] > 0) & (tile[..., 3] < 255)))
@@ -388,7 +403,9 @@ def rebuild_parts(layers, ref):
         raise ValueError("Missing usable mouth interior")
     return sorted(result, key=lambda l: l.spec.z_index), {
         "semi_alpha_layers": semi_layers,
-        "edge_defringe": dict(summarize_edges(edge_stats), reference=meta, semi_alpha_layers=semi_layers),
+        "edge_defringe": dict(summarize_edges(edge_stats), reference=meta, semi_alpha_layers=semi_layers,
+                              specks_removed_components=speck_components,
+                              specks_removed_pixels=speck_pixels),
         "version": 1, "neutral_hidden": ["mouth_cavity"],
         "cool_hair": bool(cool_hair),
         "input_layers": len(layers), "output_layers": len(result),

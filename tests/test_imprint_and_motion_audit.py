@@ -15,7 +15,7 @@ from wt_live2d.qa.pre_rig_audit import audit_layers_pre_rig
 from wt_live2d.schema.project import LayerSpec
 from wt_live2d.splitters.source_parts import (
     _clean_mask, _feather_hidden, _hair_shadow_ratio, _imprint_score, _material, _rgb_to_lab,
-    _synthesize_hidden_underlayer, rebuild_parts,
+    _align_paint, _soften_imprint, _synthesize_hidden_underlayer, rebuild_parts,
 )
 from test_rebuild import fixture_layers
 
@@ -505,3 +505,306 @@ def test_single_pixel_and_translucent_composite():
     expected[1, 2] = [60, 70, 80, 255]
     np.testing.assert_array_equal(composite([bottom, top], pixels), expected)
     assert audit_layers_pre_rig([bottom, top], expected)["imprint_pairs"] == []
+
+
+@pytest.mark.parametrize("buried,ring,error,edge,leaks", [
+    (64, 16, 18, 4, True), (63, 16, 18, 4, False), (64, 15, 18, 4, False),
+    (64, 16, 17, 4, False), (64, 16, 18, 5, False),
+])
+def test_semi_ring_limits(buried, ring, error, edge, leaks):
+    ref = np.full((16, 16, 4), 255, np.uint8)
+    base = layer("base", 0, ref.copy())
+    front = layer("front", 1, np.zeros_like(ref))
+    rgb = base.rgba.reshape(-1, 4)
+    rgb[:buried, :3] -= error
+    rgb[64:64+ring, :3] -= edge
+    alpha = front.rgba.reshape(-1, 4)
+    alpha[:buried, 3] = 255
+    alpha[64:64+ring, 3] = 127
+    stack = [base, front]
+    checks = audit_layers_pre_rig(stack, ref)["structure_checks"]
+    assert checks["semi_ring_leak_pixels"] == (ring if leaks else 0)
+    row = dict(id="base", name="base", pixels=ring)
+    assert checks["semi_ring_layers"] == ([row] if leaks else [])
+    assert audit_layers_pre_rig(stack)["structure_checks"]["semi_ring_leak_pixels"] == 0
+    cover = layer("opaque", 2, ref.copy())
+    assert audit_layers_pre_rig(stack+[cover], ref)["structure_checks"]["semi_ring_layers"] == []
+
+
+@pytest.mark.parametrize("count,tiny,baseline,flag", [
+    (6, 4, None, True), (6, 3, None, False), (5, 4, None, False),
+    (4, 0, 1, False), (5, 0, 1, True), (5, 0, 2, False), (6, 0, 2, True),
+])
+def test_fragment_limits(count, tiny, baseline, flag):
+    def pieces(n, small):
+        rgba = np.zeros((80, 80, 4), np.uint8)
+        for i in range(n):
+            row = rgba[10*i:10*i+8, :8]
+            row[..., 3] = 16
+            if i < small:
+                row[0, 0, 3] = 15
+        return layer("part", 0, rgba)
+
+    raw = [pieces(baseline, 0)] if baseline else None
+    checks = audit_layers_pre_rig([pieces(count, tiny)], raw_layers=raw)["structure_checks"]
+    row = dict(id="part", name="part", components=count, tiny_components=tiny)
+    assert checks["fragmented_layers"] == ([row] if flag else [])
+    assert checks["max_layer_components"] == count
+    assert checks["worst_fragmented_layer"] == "part"
+    assert len(audit_layers_pre_rig([], raw_layers=raw)) == 10
+
+    def native(value):
+        assert type(value) in (int, float, str, list, dict, type(None))
+        if isinstance(value, (list, dict)):
+            for item in value.values() if isinstance(value, dict) else value:
+                native(item)
+    native(checks)
+
+
+def _put(layers, src, key, area, color, alpha=255):
+    img = np.zeros_like(src)
+    img[area] = [*color, alpha]
+    src[area][..., :3] = color
+    z = len(layers)
+    layers.append(layer(f"{z}_{key}", z, img))
+    return img
+
+
+def _parts(layers, src):
+    return {p.spec.id.split("_", 1)[1]: p.rgba for p in rebuild_parts(layers, src)[0]}
+
+
+def test_soft_strokes_under_fringe_and_snap_guard():
+    layers, src = fixture_layers()
+    skin = src[10, 10, :3].copy()
+    layers[1].rgba[6:74, 6:74, :3] = skin
+    pink = [230, 174, 198]
+    _put(layers, src, "brow_l", np.s_[22:24, 17:45], [240, 199, 200])
+    _put(layers, src, "lash_lower_l", np.s_[37:39, 17:45], pink)
+    src[37:39, 29, :3] = skin
+    bang = _put(layers, src, "bangs_center", np.s_[9:25, 26:35], [80, 60, 100])
+    bang[24, 26:35, 3] = 150
+    src[24, 26:35, :3] = [255, 224, 222]
+    src[22:24, 24:26, :3] = [80, 60, 100]
+    out = _parts(layers, src)
+    assert out["brow_l"][22:24, 17:45, 3].all()
+    assert out["lash_lower_l"][37:39, 17:45, 3].all()
+    assert out["bangs_center"][24, 26:35, 3].all()
+    assert not out["bangs_center"][22:24, 24:26, 3].any()
+
+
+def test_local_light_and_foreign_chroma():
+    tile = np.full((128, 128, 4), 255, np.uint8)
+    tile[..., :3] = 170
+    seen = np.indices(tile.shape[:2])[1] < 64
+    empty = np.zeros_like(seen)
+    src = tile[..., :3].copy()
+    src[:64, :64] = 147
+    src[64:, :64] = 193
+
+    def render():
+        return _synthesize_hidden_underlayer("fabric", tile, src, _rgb_to_lab(src),
+                                             seen, ~seen, 1, empty, empty, empty)
+    aligned = render()
+    assert aligned[16, 64, 0] < 153 and aligned[112, 64, 0] > 187
+    assert abs(int(aligned[16, -1, 0])-170) < 4
+    src[:] = tile[..., :3]
+    np.testing.assert_array_equal(render(), src)
+    src[:, 64:, 0] = texture(128)[:, 64:, 0]
+    src[:, 64:, 1:] = 10
+    tile[..., :3] = src
+    assert _imprint_score(src, tile, ~seen) > .65
+    assert np.abs(render()[:, 80:].astype(int)-170).max() < 5
+
+
+def test_hidden_second_fabric_survives_foreign_patch():
+    rgb = np.full((128, 224, 3), [246, 226, 199], np.uint8)
+    seen = np.indices(rgb.shape[:2])[1] < 64
+    rgb[~seen] = [45, 53, 75]
+    expected = cv2.GaussianBlur(rgb, (0, 0), 8.)
+    rgb[40:88, 135:173] = [194, 38, 65]
+    result = _soften_imprint("fabric", rgb, np.ones_like(seen), seen, ~seen, 1)
+    np.testing.assert_array_equal(result[~seen], expected[~seen])
+
+    # A saturated second fabric covering exactly 45% is not a stray patch.
+    rgb[:, -72:] = [194, 38, 65]
+    expected = cv2.GaussianBlur(rgb, (0, 0), 8.)
+    result = _soften_imprint("fabric", rgb, np.ones_like(seen), seen, ~seen, 1)
+    np.testing.assert_array_equal(result[~seen], expected[~seen])
+
+
+def test_strong_shadow_fades_across_seam():
+    rgb = np.full((64, 512, 3), 230, np.uint8)
+    seen = np.indices(rgb.shape[:2])[1] < 256
+    lab = _rgb_to_lab(rgb)
+    base = lab[0, 0, 0]
+    lab[:, 128:256, 0] -= 34
+    _align_paint(rgb, lab, np.ones_like(seen), seen, ~seen, np.zeros(3, np.float32), 2)
+    light = _rgb_to_lab(rgb)[32, 256:, 0]
+    assert abs(light[9] - lab[32, 246, 0]) <= 6
+    assert np.all(np.diff(light) >= 0)
+    assert light[9] < light[60] < light[-1] and abs(light[-1] - base) < 1
+
+
+def test_scaled_lash_closes_three_pixel_gap():
+    layers, src = fixture_layers()
+    src = src.repeat(5, 0).repeat(5, 1)
+    for part in layers:
+        part.rgba = part.rgba.repeat(5, 0).repeat(5, 1)
+    _put(layers, src, "bangs_center", np.s_[45:85, 130:230], [80, 60, 100])
+    raw = _put(layers, src, "lash_lower_r", np.s_[185:194, 250:325], [60, 40, 55])
+    raw[185:194, 302:305] = 0
+    src[185:194, 302:305] = src[100, 100]
+    reach = cv2.dilate(raw[..., 3], None, iterations=2).astype(bool)
+    mask = _parts(layers, src)["lash_lower_r"][..., 3] > 0
+    assert cv2.connectedComponents(mask.view(np.uint8))[0] == 2
+    assert mask[189, 250:325].all()
+    assert not (mask & ~reach).any()
+
+
+def test_soft_coverage_writes_clean_underpaint():
+    layers, src = fixture_layers()
+    skin = src[10, 10, :3].copy()
+    for base in layers[:2]:
+        base.rgba[6:74, 6:74, :3] = skin
+    shirt = _put(layers, src, "outer_front", np.s_[10:26, 12:66], [48, 30, 41])
+    src[10, 12:66, :3] = skin-10
+    shirt[10, 12:66, 3] = 180
+    out = _parts(layers, src)
+    edge = out["outer_front"][10, 14:64, 3]
+    assert ((edge > 0) & (edge < 255)).sum() >= 16
+    assert (out["face_base"][10, 14:64, :3] == skin).all()
+
+
+def test_ear_mouth_and_accessory_edges():
+    layers, src = fixture_layers()
+    olive = [149, 144, 70]
+    ear = _put(layers, src, "ear_l", np.s_[32:48, 8:16], [225, 178, 160])
+    ear[32:48, 8, :3] = olive
+    layers[2].rgba[53:57, 34, :3] = olive
+    _put(layers, src, "hairpins", np.s_[10:16, 12:22], olive)
+    out = _parts(layers, src)
+    assert not out["ear_l"][32:48, 8, 3].any()
+    assert out["ear_l"][32:48, 10, 3].all()
+    assert (out["mouth_cavity"][53:57, 34, :3] == [110, 0, 0]).all()
+    assert (out["hairpins"][10:16, 12:22, :3] == olive).all()
+
+
+def test_shoulder_bridge_after_coat_translation():
+    layers, src = fixture_layers()
+    _put(layers, src, "neck", np.s_[40:48, 25:50], [225, 180, 150])
+    _put(layers, src, "torso_chest", np.s_[54:70, 20:55], [218, 212, 191])
+    _put(layers, src, "outer_front", np.s_[44:60, 20:36], [35, 30, 50])
+    out = _parts(layers, src)
+    shifted = np.roll(out["outer_front"][..., 3], 12, axis=1)
+    assert not shifted[48:54, 25:31].any()
+    assert (out["torso_chest"][48:54, 25:31, 3] == 255).all()
+
+
+def test_material_distance_and_detached_sleeve_claims():
+    layers, src = fixture_layers()
+    src[..., 3] = 0
+    src[6:74, 6:74, 3] = 255
+    hair = [140, 120, 185]
+    cloth = [35, 36, 51]
+    layers[0].rgba[6:74, 6:74, :3] = hair
+    layers[1].rgba[60:74] = 0
+    src[60:74, 6:74, :3] = hair
+    layers[0].rgba[60:74, 40:74] = 0
+    _put(layers, src, "arm_r_upper", np.s_[60:74, 40:55], cloth)
+    src[60:74, 55:57, :3] = cloth
+    src[65:70, 64:66, :3] = [39, 40, 55]
+    out = _parts(layers, src)
+    assert out["arm_r_upper"][64:70, 55:57, 3].all()
+    assert out["hair_back"][64:70, 57:74, 3].all()
+    assert not out["arm_r_upper"][64:70, 57:74, 3].any()
+
+
+def test_island_chooses_closest_neighbor_and_keeps_raw_support():
+    from wt_live2d.splitters.source_parts import _release_islands
+
+    ids = np.ones((20, 20), np.int32)
+    ids[:, 10:] = 2
+    ids[:5, :5] = 3
+    ids[16:18, 2:4] = 3
+    keys = ("hair_back", "face_base", "hat")
+    layers = [layer(f"{i}_{k}", i, np.zeros((20, 20, 4), np.uint8))
+              for i, k in enumerate(keys, 1)]
+    raw = {k: ids == i for i, k in enumerate(keys, 1)}
+    lab = np.array([[0, 0, 0], [40, 0, -20], [80, 20, 20], [25, 0, 0]], np.float32)[ids]
+    ids[8:10, 9:11] = 3
+    lab[8:10, 9:11] = lab[5, 5]
+    masks = {k: ids == i for i, k in enumerate(keys, 1)}
+    assert _release_islands(ids, layers, masks, raw, lab, 20, np.full(ids.shape, 255)) == (1, 4)
+    assert (ids[8:10, 9:11] == 1).all()
+    assert (ids[16:18, 2:4] == 3).all()
+
+
+@pytest.mark.parametrize("continuous", [True, False])
+def test_ankle_cut_preserves_only_continuous_ink(continuous):
+    layers, src = fixture_layers()
+    tone = [115, 105, 140]
+    for base in layers[:2]:
+        base.rgba[6:74, 6:74, :3] = tone
+    src[6:74, 6:74, :3] = tone
+    _put(layers, src, "leg_l", np.s_[38:72, 10:32], tone)
+    boot = _put(layers, src, "boot_l", np.s_[54:72, 10:32], tone)
+    boot[54, 10:32, 3] = 170
+    if not continuous:
+        # A different ankle material reaches the seam on both sides.
+        src[50:54, 10:32, :3] = [185, 155, 120]
+    out = _parts(layers, src)
+    edge = out["boot_l"][54, 12:30, 3]
+    if continuous:
+        assert (edge == 255).all()
+    else:
+        assert ((edge > 0) & (edge < 255)).any()
+
+
+@pytest.mark.parametrize("stroke", ["brow_l", "lash_lower_l", "sclera_l", "iris_l"])
+def test_snap_excludes_eye_guard(stroke):
+    from wt_live2d.splitters.source_parts import _snap_boundary_ownership
+
+    skin = np.full((32, 32, 4), 255, np.uint8)
+    hair = np.zeros_like(skin)
+    hair[:10] = [40, 35, 65, 255]
+    source = skin.copy()
+    source[:12] = hair[0]
+    layers = [layer("1_face_base", 1, skin), layer("2_bangs_center", 2, hair)]
+    owner = np.ones(skin.shape[:2], np.int32)
+    owner[:10] = 2
+    eye = np.zeros_like(owner, bool)
+    eye[11, 8:24] = True
+    masks = {"face_base": owner > 0, "bangs_center": owner == 2, stroke: eye}
+    _snap_boundary_ownership(owner, layers, masks, _rgb_to_lab(source[..., :3]), 1)
+    assert (owner[10:12, 8:24] == 1).all()
+    assert (owner[10:12, :6] == 2).all()
+
+
+def test_diagonal_connectivity_and_ineligible_layers():
+    img = np.zeros((40, 40, 4), np.uint8)
+    index = np.arange(10)
+    img[index, index, 3] = 16
+    main = layer("line", 0, img)
+    noise = img.copy()
+    noise[20, ::3, 3] = 255
+    stack = [main, layer("hidden", 1, noise, visible=False),
+             layer("alt", 2, noise, is_expression_alt=True),
+             layer("shade", 3, noise, blend_mode="multiply")]
+    checks = audit_layers_pre_rig(stack)["structure_checks"]
+    assert checks["fragmented_layers"] == []
+    assert checks["max_layer_components"] == 1
+    assert checks["worst_fragmented_layer"] == "line"
+
+
+def test_nose_drops_detached_dot_and_preserves_input():
+    layers, src = fixture_layers()
+    nose = _put(layers, src, "nose", np.s_[40:44, 37:43], [191, 130, 98])
+    nose[48, 39] = nose[40, 37]
+    src[48, 39] = nose[48, 39]
+    original = [l.rgba.copy() for l in layers]
+    out = _parts(layers, src)
+    assert out["nose"][40:44, 37:43, 3].all()
+    assert out["nose"][48, 39, 3] == 0
+    for before, after in zip(original, layers):
+        np.testing.assert_array_equal(before, after.rgba)

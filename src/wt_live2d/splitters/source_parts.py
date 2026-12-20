@@ -137,7 +137,7 @@ def _hair_and_skin(lab, masks, face, fg, locks):
             samples = np.logical_or.reduce([masks[k] for k in locks]) & fg & ~skin
     empty = np.zeros_like(fg)
     if not samples.any() or not skin.any():
-        return empty, empty, False
+        return empty, empty, False, None, empty
 
     def prototype(pixels):
         center = np.median(pixels, axis=0)
@@ -147,7 +147,7 @@ def _hair_and_skin(lab, masks, face, fg, locks):
     hair, hr = prototype(lab[samples])
     flesh, sr = prototype(lab[skin])
     if np.linalg.norm(hair-flesh) < 10:
-        return empty, empty, False
+        return empty, empty, False, None, empty
     values = lab[fg]
     dh = np.linalg.norm(values-hair, axis=1)
     ds = np.linalg.norm(values-flesh, axis=1)
@@ -163,7 +163,9 @@ def _hair_and_skin(lab, masks, face, fg, locks):
         hr = max(hr, min(42., 1.3*shade_radius))
         hair_like[fg] = (dh <= hr) & (dh < ds) & (ah < ab) & (ah <= 18)
         skin_like[fg] = (ds <= sr) & (ds < .35*dh) & (ab < ah)
-    return hair_like, skin_like, True
+    pure = empty.copy()
+    pure[fg] = (ds <= 10) & (ds < .30*dh)
+    return hair_like, skin_like, True, flesh, pure
 
 
 def _clean_mask(tile):
@@ -197,10 +199,19 @@ def _material(key, tile, clean, seen, lab):
     return np.clip(delta, -limits, limits)
 
 
+def _eye_guard(masks, scale):
+    protected = np.zeros_like(masks["face_base"])
+    for key, mask in masks.items():
+        if key.startswith(("brow_", "lash_", "sclera_", "iris_")):
+            protected |= mask
+    return _grow(protected, scale)
+
+
 def _snap_boundary_ownership(owner, chosen, masks, lab, scale):
     width = min(4, 2*scale)
     moving = {"bangs_center", "side_hair_l", "side_hair_r", "hairpins",
               "hat", "outer_front", "waist_ribbon"}
+    protected = _eye_guard(masks, scale)
     bases = {}
     for i, layer in enumerate(chosen, 1):
         key = _key(layer)
@@ -228,6 +239,8 @@ def _snap_boundary_ownership(owner, chosen, masks, lab, scale):
         front = front[box]
         ids = owner[box]
         rim = _grow(front, width) & ~front
+        if key.startswith(("bangs_", "side_hair_", "hat", "hairpins")):
+            rim &= ~protected[box]
         candidates = np.zeros_like(front)
         nearest = None
         for j in np.unique(ids[rim]):
@@ -261,6 +274,77 @@ def _snap_boundary_ownership(owner, chosen, masks, lab, scale):
             masks[key][box] |= connected
 
 
+def _align_paint(rgb, lab, clean, seen, hidden, shift, scale):
+    core = clean & seen
+    correction = shift
+    if core.sum() >= 256 and hidden.any():
+        delta = lab[core] - _rgb_to_lab(rgb[core])
+        if not delta.any():
+            return
+        valid = np.linalg.norm(delta-shift, axis=1) <= 42
+        if valid.any():
+            donors = core.copy()
+            donors[core] = valid
+            _, labels, _ = _nearest_colors(lab, donors)
+            table = np.empty((labels.max()+1, 3), np.float32)
+            table[labels[donors]] = delta[valid]
+            local = cv2.GaussianBlur(table[labels], (0, 0), max(12., 16.*scale))
+            lower = np.array([-38, -14, -14], np.float32)
+            upper = np.array([22, 14, 14], np.float32)
+            dist = cv2.distanceTransform((~seen).view(np.uint8), cv2.DIST_L2, 5)
+            residual = np.clip(local[clean], lower, upper)
+            decay = dist[clean, None]/(20.*scale)
+            # Ease deep shadows into the exponential falloff so the seam
+            # does not brighten abruptly within the first few pixels.
+            shadow = np.clip((-residual[:, :1]-18)/12, 0, 1)
+            weight = np.exp(-decay*(1 - shadow*np.exp(-decay)))
+            correction = weight*residual + (1-weight)*shift
+    if correction.any():
+        aligned = _rgb_to_lab(rgb[clean]) + correction
+        aligned[:, 0] = aligned[:, 0].clip(0, 100)
+        corrected = cv2.cvtColor(aligned[:, None], cv2.COLOR_LAB2RGB)
+        rgb[clean] = np.rint(corrected[:, 0]*255).clip(0, 255).astype(np.uint8)
+
+
+def _soften_imprint(key, rgb, clean, seen, imprint, scale, *, source=None):
+    core = clean & seen
+    if core.sum() >= 256:
+        # Deterministic small palette from the most populated chroma bins.
+        samples = _rgb_to_lab(rgb[core][::max(1, int(core.sum())//4096)])[:, 1:]
+        _, ids, counts = np.unique(np.floor(samples/10), axis=0, return_inverse=True,
+                                   return_counts=True)
+        chroma = _rgb_to_lab(rgb[imprint])[:, 1:]
+        foreign = np.linalg.norm(chroma, axis=1) > 24
+        for idx in counts.argsort()[-8:]:
+            center = np.median(samples[ids.ravel() == idx], axis=0)
+            foreign &= np.linalg.norm(chroma-center, axis=1) > 18
+        reject = np.zeros_like(imprint)
+        reject[imprint] = foreign
+        if foreign.any():
+            # Keep mixed boundary samples and thin islands inside the
+            # copied patch out of the extrapolation and the subsequent blur.
+            reject = _grow(reject, 2*scale) & imprint
+            # Preserve dominant fabrics unless the entire textured patch
+            # is a pixel-exact foreground copy with no surviving donors.
+            if foreign.mean() >= .45 and not (
+                    source is not None and np.array_equal(reject, imprint)
+                    and np.array_equal(rgb[imprint], source[imprint])):
+                reject[:] = False
+        if reject.any():
+            # Erode the visible donor pool as well: a few misregistered
+            # foreground pixels at the seam can flood a large excised patch.
+            safe = cv2.erode(core.view(np.uint8), None, iterations=2*scale).astype(bool)
+            if safe.sum() < 64:
+                safe = core
+            donors = safe | (clean & ~seen & ~_grow(reject | ~clean, 2*scale))
+            fill = reject | ~clean
+            rgb[fill] = _extend(rgb, ~donors)[fill]
+    if key == "hair_crown":
+        soft = cv2.GaussianBlur(rgb, (0, 0), max(3., 4.*scale), sigmaY=max(10., 14.*scale))
+        return (soft*.96).astype(np.uint8)
+    return cv2.GaussianBlur(rgb, (0, 0), max(6., scale*8.))
+
+
 def _synthesize_hidden_underlayer(key, tile, source, lab, seen, hidden, scale,
                                   hair_like, skin_like, accessories):
     clean = _clean_mask(tile)
@@ -275,11 +359,8 @@ def _synthesize_hidden_underlayer(key, tile, source, lab, seen, hidden, scale,
         steps = tuple(dict.fromkeys((stride, max(stride, 4))))
         ghost = any(_imprint_score(source, rgb, hidden & clean, step) > .65
                     for step in steps)
-        if not ghost and shift.any():
-            aligned = _rgb_to_lab(rgb[clean]) + shift
-            aligned[:, 0] = aligned[:, 0].clip(0, 100)
-            corrected = cv2.cvtColor(aligned[:, None], cv2.COLOR_LAB2RGB)
-            rgb[clean] = np.rint(corrected[:, 0]*255).clip(0, 255).astype(np.uint8)
+        if not ghost:
+            _align_paint(rgb, lab, clean, seen, hidden, shift, scale)
         if (ghost and not clean.all()) or (hidden & ~clean).any():
             # Keep cut edges out of the donors, and out of the blur for imprints.
             r = max(2, 2 * scale)
@@ -291,9 +372,7 @@ def _synthesize_hidden_underlayer(key, tile, source, lab, seen, hidden, scale,
             fill = ~interior if ghost else ~clean
             rgb[fill] = _extend(rgb, ~interior)[fill]
         if ghost:
-            rgb = cv2.GaussianBlur(rgb, (0, 0), max(6., scale*8.))
-            if key == "hair_crown":
-                rgb = (rgb*.96).astype(np.uint8)
+            rgb = _soften_imprint(key, rgb, clean, seen, hidden, scale, source=source)
         else:
             # Extension can supply missing samples, and unrelated occlusions
             # can dilute a strong local imprint in the whole hidden region.
@@ -310,7 +389,7 @@ def _synthesize_hidden_underlayer(key, tile, source, lab, seen, hidden, scale,
                     if any(_imprint_score(source, rgb, comp, step) > .65 for step in steps):
                         imprinted |= comp
             if imprinted.any():
-                soft = cv2.GaussianBlur(rgb, (0, 0), max(6., scale*8.))
+                soft = _soften_imprint(key, rgb, clean, seen, imprinted, scale)
                 rgb[imprinted] = soft[imprinted]
         return rgb
 
@@ -387,7 +466,7 @@ def _fill_pinholes(mask, allowed, max_area):
     mask[box] |= fill[labels]
 
 
-def _reassign_specks(owner, index, mask):
+def _reassign_specks(owner, index, mask, raw=None):
     candidates = _speck_candidates(owner == index, 80, .002, 4000)
     count = pixels = 0
     if candidates is None:
@@ -398,6 +477,9 @@ def _reassign_specks(owner, index, mask):
         island = labels[y:y+h, x:x+w] == label
         x += roi[1].start
         y += roi[0].start
+        # Newly acquired parts need the material-aware pass after snapping.
+        if raw is not None and not raw[y:y+h, x:x+w][island].any():
+            continue
         # Include neighbours outside the bounding box of the original layer.
         top, left = max(0, y-1), max(0, x-1)
         patch = owner[top:y+h+1, left:x+w+1]
@@ -415,6 +497,86 @@ def _reassign_specks(owner, index, mask):
             count += 1
             pixels += size
     return count, pixels
+
+
+def _release_islands(owner, chosen, masks, raw_masks, lab, hair_limit, matte):
+    keys = {i: _key(l) for i, l in enumerate(chosen, 1) if _key(l) in masks}
+    back = next((i for i, k in keys.items() if k == "hair_back"), None)
+    centers = {}
+
+    def error(i, color):
+        if i not in centers:
+            samples = (owner == i) & raw_masks[keys[i]]
+            if not samples.any():
+                samples = masks[keys[i]]
+            centers[i] = np.median(lab[samples], axis=0) if samples.any() else None
+        return np.linalg.norm(centers[i]-color) if centers[i] is not None else np.inf
+
+    count = pixels = 0
+    for i, key in keys.items():
+        visible = owner == i
+        # Fractional contours cannot be backed. Return detached fringe
+        # samples to a touching layer instead of dropping silhouette pixels.
+        visible &= matte >= 16
+        if not visible.any():
+            continue
+        box = _bounds(visible, 1)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(visible[box].view(np.uint8))
+        sizes = stats[:, 4]
+        main = 1 + sizes[1:].argmax()
+        release = sizes <= max(1500, .01*sizes[main])
+        release[[0, main]] = False
+        supported = np.zeros(len(sizes), bool)
+        supported[labels[raw_masks[key][box]]] = True
+        solid = np.zeros_like(supported)
+        solid[labels[matte[box] == 255]] = True
+        release &= ~supported | ((sizes < 64) & ~solid)
+        for label in np.flatnonzero(release):
+            x, y, w, h, size = map(int, stats[label])
+            area = np.s_[max(0, y-1):y+h+1, max(0, x-1):x+w+1]
+            island = labels[area] == label
+            patch = owner[box][area]
+            ring = cv2.dilate(island.view(np.uint8), None).astype(bool) & ~island
+            ring &= matte[box][area] >= 16
+            neighbors = np.unique(patch[ring & (patch > 0) & (patch != i)])
+            color = np.median(lab[box][area][island], axis=0)
+            if neighbors.size:
+                target = min(neighbors, key=lambda j: error(j, color))
+                # Do not undo material rejection by welding a recovered
+                # strand straight back onto an incompatible sleeve.
+                if (i == back and size >= 64 and error(target, color) > 32
+                        and error(i, color) < error(target, color)):
+                    continue
+            elif (back and back != i and box[0].start+y < hair_limit
+                  and error(back, color) < error(i, color)):
+                target = back
+            else:
+                continue
+            patch[island] = target
+            masks[key][box][area][island] = False
+            count += 1
+            pixels += size
+    return count, pixels
+
+
+def _olive(rgb):
+    r, g, b = np.moveaxis(rgb[..., :3].astype(np.int16), -1, 0)
+    return (g > b+12) & (g >= r-10) & (r+g > 2*b+20)
+
+
+def _stroke(mask, nose=False):
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask.view(np.uint8))
+    if n <= 2:
+        return mask
+    sizes = stats[:, 4]
+    main = 1 + sizes[1:].argmax()
+    if nose:
+        keep = sizes >= .15*sizes[main]
+    else:
+        keep = sizes >= 12
+        keep[labels[_grow(labels == main, 2)]] = True
+    keep[0] = False
+    return keep[labels]
 
 
 def rebuild_parts(layers, ref):
@@ -457,13 +619,24 @@ def rebuild_parts(layers, ref):
             matte, src, meta = solve_reference_matte(ref, extra_bg=pockets)
             fg = matte > 0
         del pockets
-    masks = {}
+    masks, raw_masks = {}, {}
+    brow_area = _grow(face, 3*scale)
     for l in chosen:
         key = _key(l)
         if _inside(key):
             continue
         a = l.rgba[..., 3]
         mask = a >= 112
+        raw_masks[key] = mask.copy()
+        if key.startswith(("ear_", "brow_")) and mask.any():
+            box = _bounds(mask, 1)
+            rgb = l.rgba[box]
+            if key.startswith("ear_"):
+                mask[box] &= ~(_olive(rgb) & _grow(~mask[box], 3*scale))
+            else:
+                r, g, b = np.moveaxis(rgb[..., :3].astype(np.int16), -1, 0)
+                mask[box] &= ~((g > r+10) & (g > b+15))
+                mask &= brow_area
         if key.startswith(("iris_", "sclera_", "lash_", "brow_", "mouth_", "nose")):
             if not mask.any():
                 continue
@@ -473,12 +646,8 @@ def rebuild_parts(layers, ref):
                 local = _grow(local, scale*2)
             elif key.startswith("mouth_"):
                 local = _grow(local, scale)
-            elif key.startswith("lash_"):
-                # Only retain line art close to the predicted outline.
-                local = _grow(local, scale) & (src[area].min(2) < 155)
-            elif key.startswith("brow_"):
-                # Soft brows sit higher in luminance than dark lashes; keep continuous strokes.
-                local = _grow(local, scale) & (src[area].min(2) < 188)
+            elif key.startswith(("brow_", "nose")):
+                local = _stroke(local & fg[area], key.startswith("nose"))
             mask[area] = local
         masks[key] = mask & fg
     x0, y0, fw, fh = cv2.boundingRect(face.astype(np.uint8))
@@ -490,8 +659,22 @@ def rebuild_parts(layers, ref):
     cool_hair = len(locks) == 2 and all(np.count_nonzero(cool & masks[k]) > .45*masks[k].sum()
                                         for k in locks)
     lab = _rgb_to_lab(src)
-    hair_like, skin_like, distinct = _hair_and_skin(lab, masks, face, fg, locks)
-    del blue, cool
+    hair_like, skin_like, distinct, flesh, pure = _hair_and_skin(lab, masks, face, fg, locks)
+    del blue, cool, brow_area
+    for k, mask in masks.items():
+        if k.startswith("lash_") and mask.any() and distinct and flesh is not None:
+            area = _bounds(mask, scale+2)
+            local = mask[area]
+            reach = _grow(local, scale) & fg[area]
+            ds = np.linalg.norm(lab[area]-flesh, axis=2)
+            core = parts[k].rgba[area][..., 3] >= 160
+            ink = reach & ((ds >= 10) | (core & (ds >= 6)))
+            size = 2*scale + 3
+            # A round kernel cannot bridge single-pixel gaps in thin 1x ink.
+            kernel = (cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+                      if scale >= 2 else np.ones((3, 3), np.uint8))
+            local[:] = cv2.morphologyEx(ink.view(np.uint8), cv2.MORPH_CLOSE,
+                                        kernel).astype(bool) & reach
     if distinct:
         for k in (*locks, "temple_l", "temple_r"):
             if k in masks:
@@ -502,7 +685,8 @@ def rebuild_parts(layers, ref):
             if k in masks and "side_hair_"+side in locks:
                 masks["side_hair_"+side] |= masks.pop(k)
         # Reclaim strands crossing the forehead near each lock.
-        fringe = (yy < y0 + .43*fh) & face & hair_like
+        guard = _eye_guard(masks, scale)
+        fringe = (yy < y0 + .43*fh) & face & hair_like & ~guard
         for side, half in (("l", xx < x0+fw*.5), ("r", xx >= x0+fw*.5)):
             k = "side_hair_"+side
             if k not in locks:
@@ -510,23 +694,26 @@ def rebuild_parts(layers, ref):
             masks[k] |= fringe & half & _grow(masks[k], scale*6)
         for k in (*locks, "hair_crown", "bangs_center"):
             if k in masks:
-                masks[k] &= ~(face & skin_like)
+                masks[k] &= ~(face & pure)
         # Retain the lower tips of the fringe as it crosses the forehead.
         if "bangs_center" in masks:
             bang = masks["bangs_center"]
             tips = _grow(bang, 5*scale) & face & (yy < y0+.51*fh)
-            masks["bangs_center"] |= tips & hair_like
+            masks["bangs_center"] |= tips & hair_like & ~guard
         # Keep ear skin off moving locks, but don't cut an ear-shaped seam
         # through continuous hair where the split masks overlap.
         for ek in ("ear_l", "ear_r"):
             if ek in masks:
+                # A local ear can be lighter and warmer than a shaded face.
+                if locks:
+                    ear = masks[ek]
+                    sample = lab[ear & hair_like]
+                    if len(sample):
+                        tone = np.median(sample, axis=0)
+                        skin_like |= ear & ~hair_like & (lab[..., 0] >= tone[0]-12) & (
+                            lab[..., 2] > tone[2]+10)
                 for lk in locks:
-                    masks[lk] &= ~(masks[ek] & ~hair_like)
-        # Keep eyebrow lines on the skin plane, behind the painted fringe.
-        for side in ("l", "r"):
-            k = "brow_"+side
-            if k in masks:
-                masks[k] &= face & ~hair_like
+                    masks[lk] &= ~(masks[ek] & skin_like)
         # Continue the buried cheek contour under the moving side locks.
         edge = np.zeros_like(fg, np.uint8)
         cv2.ellipse(edge, (x0+fw//2, y0+int(.53*fh)), (int(.48*fw), int(.39*fh)),
@@ -554,7 +741,11 @@ def rebuild_parts(layers, ref):
         for fk in ("bangs_center", *locks, "hairpins"):
             if fk in masks:
                 front_hair_backing |= masks[fk]
-        front_hair_backing &= (yy < y0 + .45*fh) & fg
+        radius = 3*scale
+        front_hair_backing = cv2.morphologyEx(
+            front_hair_backing.view(np.uint8), cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*radius+1,)*2)).astype(bool)
+        front_hair_backing &= (yy < y0 + .36*fh) & fg
     # Remove duplicate back accessories only when a foreground copy covers them.
     if "back_acc" in masks and "hat" in masks:
         mask = masks["back_acc"]
@@ -598,13 +789,29 @@ def rebuild_parts(layers, ref):
                                                        cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
         lut = np.zeros(labels.max()+1, np.int32)
         lut[labels[owner > 0]] = owner[owner > 0]
-        gap_hair = hair_like & (yy < y0 + 4*fh)
-        near = holes & (~gap_hair | (dist <= np.where(yy > y0+fh, 2, 5)*scale))
-        owner[near] = lut[labels[near]]
-        for i, l in enumerate(chosen, 1):
-            k = _key(l)
-            if k == "hair_back":
-                owner[holes & ~near] = i
+        y, x = np.nonzero(holes)
+        targets = lut[labels[y, x]]
+        back = next((i for i, l in enumerate(chosen, 1) if _key(l) == "hair_back"), None)
+        if back is not None:
+            _, components = cv2.connectedComponents(fg.view(np.uint8))
+            detached = np.ones(components.max()+1, bool)
+            detached[components[owner > 0]] = False
+            unbacked = detached[components[y, x]]
+            del components
+            for i in np.unique(targets):
+                if i == back:
+                    continue
+                select = (targets == i) & (y < y0 + 4*fh)
+                if not select.any():
+                    continue
+                mid = np.median(lab[owner == i], axis=0)
+                rows, cols = y[select], x[select]
+                error = np.linalg.norm(lab[rows, cols]-mid, axis=1)
+                close = dist[rows, cols] <= 4*scale
+                # Preserve a detached matching stroke with no competing hair evidence.
+                exact = unbacked[select] & (error < .01) & ~hair_like[rows, cols]
+                targets[select] = np.where((close & (error <= 32)) | exact, i, back)
+        owner[y, x] = targets
         del labels, dist, lut
     if distinct:
         back_index = next(i for i, l in enumerate(chosen, 1) if _key(l) == "hair_back")
@@ -614,7 +821,7 @@ def rebuild_parts(layers, ref):
     for i, layer in enumerate(chosen, 1):
         key = _key(layer)
         if key in masks and not key.startswith(FINE_PARTS):
-            count, pixels = _reassign_specks(owner, i, masks[key])
+            count, pixels = _reassign_specks(owner, i, masks[key], raw_masks[key])
             speck_components += count
             speck_pixels += pixels
     _snap_boundary_ownership(owner, chosen, masks, lab, scale)
@@ -625,6 +832,10 @@ def rebuild_parts(layers, ref):
         count, pixels = _reassign_specks(owner, back_index, backing_mask)
         speck_components += count
         speck_pixels += pixels
+    count, pixels = _release_islands(owner, chosen, masks, raw_masks, lab, y0+4*fh, matte)
+    speck_components += count
+    speck_pixels += pixels
+    del raw_masks
     result = []
     edge_stats = {}
     backing = np.zeros_like(fg)
@@ -633,8 +844,10 @@ def rebuild_parts(layers, ref):
     semi_layers = 0
     for i, layer in enumerate(chosen, 1):
         k = _key(layer)
+        layer = Layer(layer.spec, layer.rgba)
         img = layer.rgba
         if _inside(k):
+            img = img.copy()
             # Only the central opening should move. Cut out stray chroma-key residue.
             alpha = img[..., 3]
             valid = alpha >= 160
@@ -650,6 +863,11 @@ def rebuild_parts(layers, ref):
             alpha[box] = np.where(keep, 255, 0)
             rgb_box = img[box][..., :3]
             # Remove olive/green chroma-key halo on the mouth opening rim.
+            edge = cv2.erode(keep.view(np.uint8), None, iterations=3*scale,
+                             borderType=cv2.BORDER_CONSTANT, borderValue=0) == 0
+            olive = keep & edge & _olive(rgb_box)
+            if olive.any() and (keep & ~olive).any():
+                rgb_box[olive] = _extend(rgb_box, ~keep | olive)[olive]
             green_rim = keep & (rgb_box[..., 1] > rgb_box[..., 0])
             if green_rim.any():
                 rgb_box[green_rim, 1] = rgb_box[green_rim, 0]
@@ -731,6 +949,12 @@ def rebuild_parts(layers, ref):
                         cols = np.arange(fg.shape[1])[None, :]
                         span_mask = (cols >= l_env[:, None]) & (cols <= r_env[:, None])
                         occupied[y_upper:y_waist] |= span_mask & fg[y_upper:y_waist]
+        if k == "torso_chest" and "outer_front" in masks:
+            overlap = masks["outer_front"] & fg
+            occupied |= _grow(occupied, 3*scale) & overlap
+            if "neck" in masks:
+                occupied |= (_grow(occupied, 6*scale) & _grow(masks["neck"], 6*scale)
+                             & overlap)
         if k.startswith("leg_") and ("skirt_front" in masks or "skirt_inner" in masks):
             # Extend thighs slightly upward behind the opaque skirt so body lean/lift
             # never opens a transparent gap under the skirt hem.
@@ -767,6 +991,18 @@ def rebuild_parts(layers, ref):
         # A second alpha ramp would require a duplicate stroke underneath
         # to keep the neutral composite exact.
         editable = rim & backing[area] & seen & ~protect_ink[area]
+        # The ankle cut often splits one continuous painted stocking.
+        # On a same-material joint keep the flattened stroke on the moving
+        # piece, just as for ink. Never harden the external silhouette.
+        if k.startswith("boot_"):
+            leg = masks.get("leg_" + k.removeprefix("boot_"))
+            if leg is not None:
+                joint = editable & leg[area]
+                other = _grow(joint, 2*scale) & leg[area] & ~local
+                if joint.any() and other.any():
+                    tone = np.median(lab[area][other], axis=0)
+                    if np.median(np.linalg.norm(lab[area][joint]-tone, axis=1)) <= 6:
+                        editable &= ~joint
         transition = editable & (original > 0) & (original < 255)
         hidden = local & ~seen
         tile[hidden, 3] = 255
@@ -794,18 +1030,21 @@ def rebuild_parts(layers, ref):
                     _lock_shadows(replacement, hidden, masks, locks, src, fg, area, scale*4., seen)
             replacements[k] = area, hidden, replacement, seen.copy()
             contrast = np.linalg.norm(_rgb_to_lab(replacement[hidden])-lab[area][hidden], axis=1)
-            protect_ink[area][hidden] |= contrast > 6
+            # A matched cast shadow can hide a high-contrast cut in the
+            # original paint. Keep that stroke on the moving foreground.
+            raw_light = _rgb_to_lab(orig_tile[hidden, :3])[:, 0]
+            shadow = (original[hidden] >= 160) & (raw_light - lab[area][hidden, 0] > 22)
+            protect_ink[area][hidden] |= (contrast > 6) | shadow
         # Keep the reference contour and all hidden overlap immutable.
         refined, info = refine_layer_edges_topology_safe(tile, editable=editable)
         tile[:] = refined
-        if not k.startswith(FINE_PARTS):
-            cleaned, removed = prune_isolated_specks(
-                tile, min_area=64, max_rel_area=.001, alpha_threshold=16, min_main_area=4000,
-                protected=seen & ~backing[area])
-            tile[:] = cleaned
-            del cleaned
-            speck_components += removed["removed_components"]
-            speck_pixels += removed["removed_pixels"]
+        cleaned, removed = prune_isolated_specks(
+            tile, min_area=12 if k.startswith("brow_") else 64, max_rel_area=1., alpha_threshold=15,
+            protected=seen & ~backing[area])
+        tile[:] = cleaned
+        del cleaned
+        speck_components += removed["removed_components"]
+        speck_pixels += removed["removed_pixels"]
         edge_stats[layer.spec.id] = info
         backing[area] |= tile[..., 3] == 255
         semi_layers += int(np.any((tile[..., 3] > 0) & (tile[..., 3] < 255)))
@@ -813,9 +1052,8 @@ def rebuild_parts(layers, ref):
     if not any(_key(l) == "mouth_cavity" for l in result):
         raise ValueError("Missing usable mouth interior")
     result.sort(key=lambda l: l.spec.z_index)
-    # A nominally hidden donor can still show through an antialiased edge.
-    # Commit new fills only behind opaque pixels of the final, refined stack.
-    covered = np.zeros_like(fg)
+    # Clean the backing beneath fractional foreground coverage as well.
+    covered_any = np.zeros_like(fg)
     for layer in reversed(result):
         if not layer.spec.visible:
             continue
@@ -823,10 +1061,10 @@ def rebuild_parts(layers, ref):
         if patch is not None:
             area, hidden, replacement, seen = patch
             tile = layer.rgba[area]
-            write = hidden & covered[area] & (tile[..., 3] > 0)
-            distance = cv2.distanceTransform(covered[area].view(np.uint8), cv2.DIST_L2, 5)
+            write = hidden & covered_any[area] & (tile[..., 3] > 0)
+            distance = cv2.distanceTransform(covered_any[area].view(np.uint8), cv2.DIST_L2, 5)
             _feather_hidden(tile, src[area], seen, replacement, write, distance, scale)
-        covered |= layer.rgba[..., 3] == 255
+        covered_any |= layer.rgba[..., 3] > 0
     return result, {
         "semi_alpha_layers": semi_layers,
         "edge_defringe": dict(summarize_edges(edge_stats), reference=meta, semi_alpha_layers=semi_layers,

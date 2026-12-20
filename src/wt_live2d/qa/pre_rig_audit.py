@@ -197,7 +197,48 @@ def _previews(out, comp, exposed, stray, result):
         result[field] = str(out / filename)
 
 
-def audit_layers_pre_rig(layers, reference=None, *, out_dir=None, face_width=None) -> dict:
+def _component_sizes(alpha):
+    _, _, stats, _ = cv2.connectedComponentsWithStats((alpha >= 16).view(np.uint8), connectivity=8)
+    return stats[1:, cv2.CC_STAT_AREA]
+
+
+def _integrity(regions, reference, raw_layers, checks):
+    raw = {l.spec.id: l for l in raw_layers} if raw_layers is not None else {}
+    checks.update(fragmented_layers=[], max_layer_components=0, worst_fragmented_layer=None,
+                  semi_ring_leak_pixels=0, semi_ring_layers=[])
+    above = np.ones(reference.shape[:2], np.float32) if reference is not None else None
+    for layer, _, roi in reversed(regions):
+        spec = layer.spec
+        tile = layer.rgba[roi]
+        sizes = _component_sizes(tile[..., 3])
+        count, tiny = len(sizes), int((sizes < 64).sum())
+        if count > checks["max_layer_components"]:
+            checks.update(max_layer_components=count, worst_fragmented_layer=spec.id)
+        inflated = False
+        if count >= 5 and spec.id in raw:
+            baseline = len(_component_sizes(raw[spec.id].rgba[..., 3]))
+            inflated = count >= 3 * baseline
+        if inflated or (count >= 6 and tiny >= 4):
+            checks["fragmented_layers"].append(dict(id=spec.id, name=spec.name,
+                                                    components=count, tiny_components=tiny))
+        if above is None:
+            continue
+        # Accumulate transmittance so overlapping soft edges stay fractional.
+        alpha = tile[..., 3].astype(np.float32) * (spec.opacity / 255.)
+        trans = above[roi]
+        solid = alpha >= 1
+        buried = solid & (trans == 0)
+        ring = solid & (trans > 0) & (trans < 1)
+        pixels = int(ring.sum())
+        if pixels >= 16 and buried.sum() >= 64:
+            diff = cv2.absdiff(tile[..., :3], reference[roi][..., :3])
+            if diff[buried].mean() >= 18 and diff[ring].mean() <= 4:
+                checks["semi_ring_layers"].append(dict(id=spec.id, name=spec.name, pixels=pixels))
+                checks["semi_ring_leak_pixels"] += pixels
+        trans *= 1 - alpha
+
+
+def audit_layers_pre_rig(layers, reference=None, *, out_dir=None, face_width=None, raw_layers=None) -> dict:
     layers = sorted(layers, key=lambda l: l.spec.z_index)
     visible = [l for l in layers
                if l.spec.visible and not l.spec.alternative and l.spec.opacity > 0
@@ -263,6 +304,7 @@ def audit_layers_pre_rig(layers, reference=None, *, out_dir=None, face_width=Non
     result["total_far_stray_pixels"] = int(stray.sum())
     _imprints(regions, result)
     checks = result["structure_checks"] = _structure(regions)
+    _integrity(regions, reference, raw_layers, checks)
     if reference is not None or out_dir is not None:
         comp = composite(layers, reference if reference is not None else visible[0].rgba, regions=bounds)
     if reference is not None:

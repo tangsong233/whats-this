@@ -96,9 +96,11 @@ def run_refine_pipeline(manifest_path, output_dir, *, enable_edge_refine=True,
     before, heat_before = quality(composite(layers, reference), reference, white_background=rebuild_source)
     reconstruction = {}
     edge_quality = {}
+    raw_layers = None
     if rebuild_source:
         from ..splitters.source_parts import rebuild_parts
 
+        raw_layers = layers
         layers, reconstruction = rebuild_parts(layers, reference)
         edge_quality = reconstruction["edge_defringe"]
         reports, edges, faces, seams = [], {}, {}, {}
@@ -126,7 +128,8 @@ def run_refine_pipeline(manifest_path, output_dir, *, enable_edge_refine=True,
     diagnostics = layer_error_diagnostics(layers, preview, reference, white_background=rebuild_source)
     # Preserve the original file set for plain refine and existing PSD previews.
     audit_dir = out if not prefix and (rebuild_source or any(margin)) else None
-    audit = audit_layers_pre_rig(layers, reference, out_dir=audit_dir)
+    audit = audit_layers_pre_rig(layers, reference, out_dir=audit_dir, raw_layers=raw_layers)
+    del raw_layers
     if build_psd:
         if reconstruction:
             # The neutral composite excludes the opening. PSD2Live needs the

@@ -808,3 +808,36 @@ def test_nose_drops_detached_dot_and_preserves_input():
     assert out["nose"][48, 39, 3] == 0
     for before, after in zip(original, layers):
         np.testing.assert_array_equal(before, after.rgba)
+
+
+@pytest.mark.parametrize("count,flag", [(5, False), (6, True)])
+def test_pipeline_fragment_inflation(tmp_path, monkeypatch, count, flag):
+    from wt_live2d.orchestrator import pipeline
+    from wt_live2d.splitters import source_parts
+
+    def parts(n):
+        rgba = np.zeros((96, 96, 4), np.uint8)
+        for i in range(n):
+            rgba[12*i:12*i+10, :10] = 255
+        return [layer("part", 0, rgba)]
+
+    raw, rebuilt = parts(2), parts(count)
+    ref = texture()
+    monkeypatch.setattr(pipeline, "load_images", lambda path: (raw, ref))
+
+    def rebuild(layers, reference):
+        assert layers is raw and reference is ref
+        return rebuilt, {"edge_defringe": {}}
+
+    def audit(layers, reference, *, out_dir, raw_layers):
+        assert layers is rebuilt and raw_layers is raw
+        return audit_layers_pre_rig(layers, reference, out_dir=out_dir, raw_layers=raw_layers)
+
+    monkeypatch.setattr(source_parts, "rebuild_parts", rebuild)
+    monkeypatch.setattr(pipeline, "audit_layers_pre_rig", audit)
+    report = pipeline.run_refine_pipeline(tmp_path / "manifest.json", tmp_path,
+                                          rebuild_source=True, build_psd=False)
+    checks = report.pre_rig_audit["structure_checks"]
+    assert checks["max_layer_components"] == count
+    assert bool(checks["fragmented_layers"]) is flag
+    assert not audit_layers_pre_rig(rebuilt, ref)["structure_checks"]["fragmented_layers"]

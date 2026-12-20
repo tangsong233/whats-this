@@ -1,13 +1,18 @@
 """Bridge to a separately configured local See-through checkout."""
+from collections import deque
 import json
+import math
 import os
 from pathlib import Path
 import re
 import subprocess
 from typing import get_args
 
-from PIL import Image
+import cv2
+import numpy as np
+from PIL import Image, ImageChops
 
+from ..postprocess.edge_cleaner import solve_reference_matte
 from ..postprocess.psd_builder import staging_directory
 from ..schema.project import LayerManifest, LayerSpec, LayerRole
 from ..schema.split import SplitRunReport
@@ -36,6 +41,81 @@ def _role(name):
     return "base" if "base" in tokens else "other"
 
 
+def _reference_mask(source):
+    # Keep matte solving and every IoU evaluation on the same bounded grid.
+    w, h = source.size
+    factor = min(1., 512 / max(w, h))
+    size = max(1, round(w * factor)), max(1, round(h * factor))
+    if "A" in source.getbands() or "transparency" in source.info:
+        alpha = (source if "A" in source.getbands() else source.convert("RGBA")).getchannel("A")
+        if alpha.getextrema()[0] < 250:
+            return (np.asarray(alpha.resize(size, Image.Resampling.NEAREST)) >= 16).astype(np.uint8)
+    small = source.resize(size, Image.Resampling.NEAREST).convert("RGBA")
+    try:
+        return (solve_reference_matte(np.asarray(small))[0] > 0).astype(np.uint8)
+    except ValueError:
+        return None
+
+
+def _align_square(alpha, target, canvas, default):
+    """Fit a uniform scale and crop offsets in original reference pixels."""
+    th, tw = target.shape
+    area = cv2.countNonZero(target)
+    if not .01 <= area / target.size < .98:
+        return default
+    mask = (np.asarray(alpha) >= 16).astype(np.uint8)
+    x, y, width, height = cv2.boundingRect(mask)
+    if not width or not height:
+        return default
+    dx, dy = tw / canvas[0], th / canvas[1]
+    left, top, rw, rh = cv2.boundingRect(target)
+    rx, ry = rw / dx / width, rh / dy / height
+    if abs(rx / ry - 1) > .15:
+        return default
+
+    def score(sx, sy, ox, oy):
+        # OpenCV samples pixel centers. Offsets are subtracted by the exporter.
+        matrix = np.array([[sx * dx, 0, (.5 * sx - ox) * dx - .5],
+                           [0, sy * dy, (.5 * sy - oy) * dy - .5]])
+        warped = cv2.warpAffine(mask, matrix, (tw, th), flags=cv2.INTER_NEAREST)
+        overlap = cv2.countNonZero(cv2.bitwise_and(warped, target))
+        return overlap / (area + cv2.countNonZero(warped) - overlap)
+
+    initial = score(*default)
+    if initial >= .88:
+        return default
+    best, transform = -1., default
+
+    def consider(scale, ox, oy):
+        nonlocal best, transform
+        candidate = scale, scale, round(ox), round(oy)
+        iou = score(*candidate)
+        if iou > best:
+            best, transform = iou, candidate
+
+    for scale in (ry, rx, math.sqrt(rx * ry)):
+        for u in (.5, 0, 1):
+            for v in (.5, 0, 1):
+                consider(scale, (x + u * width) * scale - (left + u * rw) / dx,
+                         (y + v * height) * scale - (top + v * rh) / dy)
+
+    # Adjust scale about the foreground center, then refine each translation.
+    cx, cy = x + width / 2, y + height / 2
+    for step in (8, 4, 2, 1, .5, .25):
+        scale, _, ox, oy = transform
+        delta = step / max(width * dx, height * dy)
+        for ds in (-delta, delta):
+            if scale + ds > 0:
+                consider(scale + ds, ox + ds * cx, oy + ds * cy)
+        scale, _, ox, oy = transform
+        for sign in (-1, 1):
+            consider(scale, ox + sign * step / dx, oy)
+        scale, _, ox, oy = transform
+        for sign in (-1, 1):
+            consider(scale, ox, oy + sign * step / dy)
+    return transform if best >= max(.75, initial + .05) else default
+
+
 def _unpack(psd_path, image_path, root, plan, allow_proportional_rescale, *, crop_box=None):
     from psd_tools import PSDImage
     from psd_tools.constants import BlendMode
@@ -43,6 +123,10 @@ def _unpack(psd_path, image_path, root, plan, allow_proportional_rescale, *, cro
     psd = PSDImage.open(psd_path)
     with Image.open(image_path) as source:
         canvas = source.size
+        target = None
+        if (allow_proportional_rescale and crop_box is None and psd.width == psd.height
+                and psd.size != canvas):
+            target = _reference_mask(source)
     w, h = canvas
     directory = "seethrough_layers"
     if crop_box is not None:
@@ -76,6 +160,17 @@ def _unpack(psd_path, image_path, root, plan, allow_proportional_rescale, *, cro
     roles = {part.id: part.role for part in plan.layers_front_to_back} if plan else {}
     (root / directory).mkdir(parents=True, exist_ok=True)
 
+    union = Image.new("L", psd.size) if target is not None else None
+    pending = deque()
+
+    def export(spec, pixels):
+        spec.left = round(spec.left * sx) - ox
+        spec.top = round(spec.top * sy) - oy
+        if sx != 1.0 or sy != 1.0:
+            size = (max(1, round(pixels.width * sx)), max(1, round(pixels.height * sy)))
+            pixels = pixels.resize(size, Image.Resampling.LANCZOS)
+        pixels.save(root / spec.image_path)
+
     def visit(group, prefix="", opacity=1.0):
         for layer in group:
             name = layer.name.strip() or "Unnamed"
@@ -96,19 +191,28 @@ def _unpack(psd_path, image_path, root, plan, allow_proportional_rescale, *, cro
                 suffix += 1
                 key = f"{stem}_{suffix}"
             filename = f"{directory}/{len(layers):04d}.png"
-            pixels = pixels.convert("RGBA")
-            if sx != 1.0 or sy != 1.0:
-                size = (max(1, round(pixels.width * sx)), max(1, round(pixels.height * sy)))
-                pixels = pixels.resize(size, Image.Resampling.LANCZOS)
-            pixels.save(root / filename)
+            if pixels.mode != "RGBA":
+                pixels = pixels.convert("RGBA")
             layers.append(LayerSpec(
                 id=key, name=name, group=prefix.rstrip("/") or None,
-                image_path=filename, left=round(layer.left * sx) - ox, top=round(layer.top * sy) - oy,
+                image_path=filename, left=layer.left, top=layer.top,
                 z_index=len(layers), opacity=alpha, visible=layer.is_visible(),
                 blend_mode=modes[layer.blend_mode], role=roles.get(key, _role(name)),
             ))
 
+            if union is None:
+                export(layers[-1], pixels)
+            else:
+                pending.append(pixels)
+                if layers[-1].visible and alpha > 0:
+                    channel = pixels.getchannel("A")
+                    union.paste(ImageChops.lighter(union.crop(layer.bbox), channel), layer.bbox)
+
     visit(psd)
+    if union is not None:
+        sx, sy, ox, oy = _align_square(union, target, canvas, (sx, sy, ox, oy))
+        for spec in layers:
+            export(spec, pending.popleft())
     if not layers:
         raise RuntimeError("See-through PSD contains no valid pixel layers")
     w, h = canvas

@@ -885,6 +885,17 @@ function reports() {
   if (audit?.structure_checks?.min_visible_texture_ratio != null) {
     $('mae').textContent += ' · 纹理锐度 ' + audit.structure_checks.min_visible_texture_ratio;
   }
+  const checks = audit?.structure_checks;
+  if (checks?.semi_ring_leak_pixels > 0) {
+    $('mae').textContent += ' · 半透环漏色 ' + checks.semi_ring_leak_pixels + 'px';
+  } else if (checks?.semi_ring_leak_pixels === 0 && audit?.scale > 0) {
+    $('mae').textContent += ' · 半透环 0';
+  }
+  if (checks?.fragmented_layers?.length > 0) {
+    $('mae').textContent += ' · 碎裂图层 ' + checks.fragmented_layers.length + ' 个 (max ' + checks.max_layer_components + ')';
+  } else if (checks?.fragmented_layers?.length === 0 && audit?.scale > 0) {
+    $('mae').textContent += ' · 碎裂 0';
+  }
   for (const [name, label] of [['pre_rig_cyan.png', '青底预检 ↗'], ['pre_rig_exposure.png', '露底与夹带图 ↗']]) {
     if (files.has(name)) $('download').append(link(files.get(name), label, false));
   }

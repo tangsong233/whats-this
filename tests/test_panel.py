@@ -1152,3 +1152,18 @@ def test_image_gateway_with_google_planning_and_review(workspace, service):
         run(api, "run", mode="dynamic", rig=True, qa=True, use_visual_review=True)
         assert [call[0] for call in images.calls] == ["rest-image"] * 2
         assert len(reviewer.requests) == 1 and sorted(closed) == ["google", "google", "image"]
+
+
+def test_structure_gate_summary(panel):
+    script = panel.get("/static/app.js").text
+    summary = script.split("function reports() {", 1)[1].split("pre_rig_cyan.png", 1)[0]
+    assert "innerHTML" not in script
+    assert "const checks = audit?.structure_checks" in summary
+    assert "checks?.semi_ring_leak_pixels > 0" in summary
+    assert "' · 半透环漏色 ' + checks.semi_ring_leak_pixels + 'px'" in summary
+    assert "checks?.semi_ring_leak_pixels === 0 && audit?.scale > 0" in summary
+    assert "' · 半透环 0'" in summary
+    assert "checks?.fragmented_layers?.length > 0" in summary
+    assert "' · 碎裂图层 ' + checks.fragmented_layers.length + ' 个 (max ' + checks.max_layer_components" in summary
+    assert "checks?.fragmented_layers?.length === 0 && audit?.scale > 0" in summary
+    assert "' · 碎裂 0'" in summary

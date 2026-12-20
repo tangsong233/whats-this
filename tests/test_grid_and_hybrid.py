@@ -371,3 +371,81 @@ def test_hybrid_rejects_external_layer(project, scene):
     path.write_bytes(json.dumps(data).encode())
     with pytest.raises(ValueError, match="outside project"):
         import_layer_image(sprite(), source, plan, root, part_id="009_brow_l")
+
+
+def _square_parts(tmp_path, reference, size=(40, 80)):
+    source = tmp_path / "ref.png"
+    reference.save(source)
+    path = tmp_path / "parts.psd"
+    psd = PSDImage.new("RGB", (160, 160))
+    for i in range(2):
+        tile = Image.new("RGBA", (size[0], size[1] // 2), "navy")
+        psd.create_pixel_layer(tile, name=f"piece{i}", left=60, top=40+i*tile.height)
+    hidden = psd.create_pixel_layer(Image.new("RGBA", (160, 160), "red"), name="hidden")
+    hidden.visible = False
+    psd.save(path)
+    out = tmp_path / "out"
+    report = unpack_seethrough_psd(path, source, out)
+    result = Image.new("L", reference.size)
+    for spec in read_manifest(report.manifest_path).layers:
+        if spec.visible:
+            with Image.open(out / spec.image_path) as tile:
+                result.paste(tile.getchannel("A"), (spec.left, spec.top))
+    return result
+
+
+@pytest.mark.parametrize("background", ["white", None])
+def test_square_margin_alignment(tmp_path, background):
+    import numpy as np
+
+    ref = Image.new("RGBA", (240, 320), background)
+    box = (32, 45, 142, 265)
+    ref.paste("navy", box)
+    result = _square_parts(tmp_path, ref)
+    assert max(abs(a-b) for a, b in zip(result.getbbox(), box)) <= 3
+    expected = np.zeros((320, 240), bool)
+    expected[45:265, 32:142] = True
+    default = np.zeros_like(expected)
+    default[80:240, 80:160] = True
+
+    def iou(mask):
+        return (mask & expected).sum() / (mask | expected).sum()
+
+    score = iou(np.asarray(result) >= 16)
+    assert score > .95 and score > iou(default) + .4
+
+
+@pytest.mark.parametrize("box", [
+    (80, 80, 160, 240), (82, 81, 162, 241),  # already aligned / high IoU
+    None, (10, 20, 20, 40), (0, 0, 239, 319), (10, 10, 130, 170),
+])
+def test_square_alignment_guards(tmp_path, box):
+    ref = Image.new("RGBA", (240, 320))
+    if box:
+        ref.paste("navy", box)
+    # Keep the near-full case aspect-compatible so only the area guard rejects it.
+    size = (60, 80) if box == (0, 0, 239, 319) else (40, 80)
+    result = _square_parts(tmp_path, ref, size)
+    default = Image.new("L", ref.size)
+    default.paste(255, (80, 80, 80 + size[0]*2, 240))
+    assert result.tobytes() == default.tobytes()
+
+
+@pytest.mark.parametrize("case", ["empty", "low_overlap", "small_gain"])
+def test_square_rejects_unreliable_fit(case):
+    import numpy as np
+    from wt_live2d.splitters.seethrough_adapter import _align_square
+
+    alpha = Image.new("L", (200, 200))
+    if case != "empty":
+        alpha.paste(255, (60, 50, 140, 150))
+    target = np.zeros((200, 160), np.uint8)
+    target[50:150, 40:120] = 1
+    if case == "low_overlap":
+        target[55:145, 45:115] = 0
+    elif case == "small_gain":
+        # An offset correction cannot recover the missing interior.
+        target[80:120, 65:95] = 0
+        target = np.roll(target, 1, axis=1)
+    default = (1., 1., 20, 0)
+    assert _align_square(alpha, target, (160, 200), default) == default

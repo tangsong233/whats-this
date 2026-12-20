@@ -139,8 +139,8 @@ def _structure(regions):
         # A padded exterior joins all border-connected empty components.
         void = np.pad((~hair).view(np.uint8), 1, constant_values=1)
         cv2.floodFill(void, None, (0, 0), 0, flags=4)
-        checks["back_hair_face_cov_pct"] = round(100*np.count_nonzero(hair & solid)/count, 2)
-        checks["back_hair_face_hole_pct"] = round(100*np.count_nonzero(void[1:-1, 1:-1] & solid)/count, 2)
+        checks["back_hair_face_cov_pct"] = float(round(100*np.count_nonzero(hair & solid)/count, 2))
+        checks["back_hair_face_hole_pct"] = float(round(100*np.count_nonzero(void[1:-1, 1:-1] & solid)/count, 2))
     return checks
 
 

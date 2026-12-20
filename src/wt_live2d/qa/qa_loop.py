@@ -108,6 +108,11 @@ def _edge_audit(record, root, rig_report, reference_path):
         with Image.open(reference_path) as ref:
             scale = metric.width / ref.width, metric.height / ref.height
         regions = {"face": [round(v * scale[i % 2]) for i, v in enumerate(regions["face"])]}
+    elif not reference_path:
+        face = regions.get("face")
+        if not (face and len(face) == 4 and 0 <= face[0] < face[2] <= metric.width
+                and 0 <= face[1] < face[3] <= metric.height):
+            regions = None
     return build_qa_edge_sheet(image, root / "qa_edge_sheet.png", regions=regions)
 
 

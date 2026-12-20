@@ -481,3 +481,58 @@ def test_accepted_then_regressed(workspace, service):
     assert report.rounds_executed == 3 and report.final_score == 7
     assert report.rounds[-1].rolled_back and not report.passed
     assert operations(service)[-2:] == ["history_checkout", "project_export_target"]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_rig_qa_companions(workspace, psd, service, monkeypatch, explicit):
+    from wt_live2d.orchestrator import pipeline
+
+    service.png = pose(workspace).read_bytes()
+    folder = Path(psd).resolve().parent
+    ref, report = folder / "model_reference.png", folder / "postprocess_report.json"
+    ref.write_bytes(service.png)
+    report.write_text("{}", encoding="utf-8")
+    args = ["rig", "--psd", str(psd), "--out", str(workspace / "out"), "--qa"]
+    if explicit:
+        ref, report = workspace / "pose.png", workspace / "override.json"
+        report.write_text("{}", encoding="utf-8")
+        args.extend(["--reference", str(ref), "--postprocess-report", str(report)])
+    captured = {}
+
+    def capture(root, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(passed=True)
+
+    monkeypatch.setattr(pipeline, "run_qa_stage", capture)
+    assert main(args) == 0
+    assert Path(captured["reference_image_path"]) == ref
+    assert Path(captured["postprocess_report_path"]) == report
+
+
+@pytest.mark.parametrize("limit,gate", [(.005, "interior_hole_ratio"), (.2, "motion_hole_tear")])
+def test_motion_cavity_clusters(workspace, limit, gate):
+    def frame(name, gaps):
+        image = Image.new("RGBA", (512, 512))
+        image.paste("blue", (40, 40, 472, 472))
+        for box in gaps:
+            image.paste((0, 0, 0, 0), box)
+        path = workspace / f"{name}.png"
+        image.save(path)
+        return path
+
+    gap = (100, 100, 130, 200)
+    paths = [
+        frame("neutral", [gap]),
+        frame("slide10", [(110, 100, 140, 200)]),
+        frame("slide20", [(120, 100, 150, 200)]),
+        frame("new", [gap, (300, 300, 330, 400)]),
+        frame("expand", [(100, 100, 160, 200)]),
+        frame("split", [(80, 100, 110, 200), (120, 100, 150, 200)]),
+    ]
+    cfg = QAConfig(max_interior_hole_ratio=limit, max_motion_hole_increase_ratio=.002)
+    metrics = inspect_pose_renders(paths, pose_names=[p.stem for p in paths],
+                                   reference_image_path=paths[0], config=cfg)
+    assert [m.interior_hole_pixels for m in metrics] == [0, 0, 0, 3000, 3000, 3000]
+    assert all(m.passed for m in metrics[:3])
+    for metric in metrics[3:]:
+        assert not metric.passed and any(f.startswith(gate) for f in metric.failures)

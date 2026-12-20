@@ -234,6 +234,11 @@ def run_rig_stage(psd_path, output_dir, *, config=None, client=None,
         return run_auto_rig(psd_path, output_dir, client=client, **options)
     if not cfg.render_poses:
         raise ValueError("--qa requires pose rendering, remove --no-render")
+    folder = Path(psd_path).resolve().parent
+    if reference_image_path is None and (folder / "model_reference.png").is_file():
+        reference_image_path = folder / "model_reference.png"
+    if postprocess_report_path is None and (folder / "postprocess_report.json").is_file():
+        postprocess_report_path = folder / "postprocess_report.json"
     with rig_connection(cfg, client) as mcp:
         rig = run_auto_rig(psd_path, output_dir, client=mcp, **options)
         result = run_qa_stage(

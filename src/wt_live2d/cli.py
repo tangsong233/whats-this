@@ -242,6 +242,8 @@ def main(argv=None):
     rig.add_argument("--psd", required=True)
     rig.add_argument("--out", required=True)
     rig.add_argument("--endpoint")
+    rig.add_argument("--reference")
+    rig.add_argument("--postprocess-report")
     rig.add_argument("--nine-view-sheet")
     rig.add_argument("--modifiers", default="recommended",
                      choices=("recommended", "empty", "minimal", "default", "full"))
@@ -343,6 +345,8 @@ def main(argv=None):
                 save_project=not args.no_save_project,
             )
             report = run_rig_stage(args.psd, args.out, config=config, qa_client=reviewer,
+                                   reference_image_path=args.reference,
+                                   postprocess_report_path=args.postprocess_report,
                                    qa=args.qa, qa_config=_qa_config(args, args.qa_visual_review),
                                    nine_view_sheet_path=args.nine_view_sheet)
             print(report.model_dump_json(indent=2))

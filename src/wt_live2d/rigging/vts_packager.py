@@ -134,10 +134,13 @@ def _icon(source, box, destination):
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
     else:
         x0, y0, x1, y1 = image.getbbox() or (0, 0, image.width, image.height)
-        side = min(x1 - x0, y1 - y0) * 1.05
+        side = min(min(x1 - x0, y1 - y0) * 1.05, image.width, image.height)
         cx, cy = (x0 + x1) / 2, y0 + side / 2
     left, top = round(cx - side / 2), round(cy - side / 2)
     size = max(1, round(side))
+    if box is None:
+        left = max(0, min(left, image.width - size))
+        top = max(0, min(top, image.height - size))
     image.crop((left, top, left + size, top + size)).resize((512, 512), Image.Resampling.LANCZOS).save(destination)
 
 

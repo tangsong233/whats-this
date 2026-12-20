@@ -340,7 +340,7 @@ def _soften_imprint(key, rgb, clean, seen, imprint, scale, *, source=None):
             fill = reject | ~clean
             rgb[fill] = _extend(rgb, ~donors)[fill]
     if key == "hair_crown":
-        soft = cv2.GaussianBlur(rgb, (0, 0), max(3., 4.*scale), sigmaY=max(10., 14.*scale))
+        soft = cv2.GaussianBlur(rgb, (0, 0), max(1.5, 2.*scale), sigmaY=max(6., 8.*scale))
         return (soft*.96).astype(np.uint8)
     return cv2.GaussianBlur(rgb, (0, 0), max(6., scale*8.))
 
@@ -396,12 +396,18 @@ def _synthesize_hidden_underlayer(key, tile, source, lab, seen, hidden, scale,
     donors = seen
     if key == "hair_back" and hair_like.any():
         light = lab[..., 0]
-        chroma = lab[hair_like, 1:]
-        center = np.median(chroma, axis=0)
-        distance = np.linalg.norm(chroma-center, axis=1)
-        donors = hair_like.copy()
-        donors[hair_like] = distance <= np.percentile(distance, 65)
-        donors &= light <= np.percentile(light[donors], 55)
+        pool = seen & hair_like
+        if pool.sum() < 256:
+            pool = hair_like
+        chroma = lab[pool, 1:]
+        distance = np.linalg.norm(chroma - np.median(chroma, axis=0), axis=1)
+        donors = pool.copy()
+        donors[pool] = distance <= np.percentile(distance, 65)
+        # Two distinct samples can both fall outside interpolated quartiles.
+        levels = light[donors]
+        if levels.size >= 3:
+            lo, hi = np.percentile(levels, (25, 75))
+            donors &= (light >= lo) & (light <= hi)
     elif key == "hair_crown":
         donors = (seen | hair_like) & ~accessories
     elif key == "face_base" and (seen & skin_like).any():
@@ -411,7 +417,7 @@ def _synthesize_hidden_underlayer(key, tile, source, lab, seen, hidden, scale,
         return cv2.GaussianBlur(source, (0, 0), max(6., scale*8.))
     rgb = _extend(source, ~donors)
     if key == "hair_back":
-        rgb = cv2.GaussianBlur(rgb, (0, 0), max(6., 8.*scale), sigmaY=max(18., 24.*scale))
+        rgb = cv2.GaussianBlur(rgb, (0, 0), max(2., 2.5*scale), sigmaY=max(16., 20.*scale))
         shade = np.linspace(.92, .98, len(rgb), dtype=np.float32)
         rgb = (rgb*shade[:, None, None]).astype(np.uint8)
     return rgb
@@ -449,6 +455,38 @@ def _background_pockets(chosen, ref, fg, bg):
     keep &= areas <= .05 * max(1, int(fg.sum()))
     keep[0] = False
     return keep[labels], int(keep.sum()), int(areas[keep].sum())
+
+
+def _bridge_waist(occupied, torso, lock_edges, fg, cx, fh, elbow, waist):
+    """Continue the trunk below the jacket and meet each lock inside solid rows."""
+    rows = np.flatnonzero(torso.any(axis=1))
+    cap = max(1, int(.22*fh))
+    for inner in lock_edges:
+        hits = np.flatnonzero(inner < fg.shape[1])
+        if hits.size:
+            waist = max(waist, hits[0] + cap)
+    # If the image ends at the waist, round against the silhouette itself.
+    waist = min(waist, np.flatnonzero(fg.any(axis=1))[-1])
+    y = np.arange(elbow, waist + 1)
+    if not y.size:
+        return
+    x = np.arange(fg.shape[1])
+    edges = []
+    for side, inner in zip((-1, 1), lock_edges):
+        # Measure from the outside of each row. Interpolate missing torso rows
+        # and carry the last valid width past a short jacket hem.
+        trunk = torso if side < 0 else torso[:, ::-1]
+        edge = np.interp(y, rows, trunk.argmax(axis=1)[rows])
+        edge = np.minimum(edge, inner[y])
+        smooth = cv2.GaussianBlur(edge[:, None], (1, 0), max(1., .035*fh))[:, 0]
+        edge = np.minimum(edge, smooth).round()
+        edges.append(edge if side < 0 else len(x) - 1 - edge)
+    left, right = edges
+    half_width = max(1, cx - left.min(), right.max() - cx)
+    curve = np.sqrt(np.maximum(0, 1 - ((x-cx)/half_width)**2))
+    rounded = y[:, None] <= waist - cap * (1 - curve)
+    span = (x >= left[:, None]) & (x <= right[:, None])
+    occupied[elbow:waist+1] |= span & rounded & fg[elbow:waist+1]
 
 
 def _fill_pinholes(mask, allowed, max_area):
@@ -737,15 +775,15 @@ def rebuild_parts(layers, ref):
             masks["outer_front"] = torso_only | (masks["outer_front"] & shoulder_lap)
     front_hair_backing = None
     if distinct and "hair_crown" in masks:
-        front_hair_backing = masks["hair_crown"].copy()
-        for fk in ("bangs_center", *locks, "hairpins"):
-            if fk in masks:
-                front_hair_backing |= masks[fk]
+        center_keep = masks.get("bangs_center", np.zeros_like(fg))
+        front_hair_backing = masks["hair_crown"] | center_keep
         radius = 3*scale
         front_hair_backing = cv2.morphologyEx(
             front_hair_backing.view(np.uint8), cv2.MORPH_CLOSE,
             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*radius+1,)*2)).astype(bool)
-        front_hair_backing &= (yy < y0 + .36*fh) & fg
+        # Follow the forehead down toward the temples, retaining the actual fringe tips.
+        offset = (xx - x0 - .5*fw) / fw
+        front_hair_backing &= ((yy < y0 + (.32 + .32*offset**2)*fh) | center_keep) & fg
     # Remove duplicate back accessories only when a foreground copy covers them.
     if "back_acc" in masks and "hat" in masks:
         mask = masks["back_acc"]
@@ -889,11 +927,18 @@ def rebuild_parts(layers, ref):
                 occupied &= (yy > y0-.19*fh) | visible
                 # Extend each long lock inward behind the sleeve. Only fill
                 # occluded pixels inside the silhouette, never across open air.
-                long_lock = (yy > y0+1.75*fh) & (yy < y0+3.40*fh) & hair_like
+                y_upper = int(y0 + 1.15*fh)
+                y_elbow = int(y0 + 1.75*fh)
+                long_lock = (yy >= y_elbow) & (yy < y0+3.40*fh) & hair_like
+                lock_edges = []
                 reach = max(1, int(.24*fw))
                 for side in (-1, 1):
                     band = (xx-x0-fw/2)*side > .67*fw
                     lock = (long_lock & band).astype(np.uint8)
+                    # Store only the inside edge, measured from the outer canvas edge.
+                    inner = lock.shape[1] - 1 - lock[:, ::side].argmax(axis=1)
+                    inner[~lock.any(axis=1)] = lock.shape[1]
+                    lock_edges.append(inner)
                     anchor = 0 if side == 1 else reach
                     under = cv2.dilate(lock, np.ones((1, reach+1), np.uint8), anchor=(anchor, 0))
                     occupied |= under.astype(bool) & band & fg
@@ -902,53 +947,28 @@ def rebuild_parts(layers, ref):
                     span = max(1, int(.08*fw))
                     joined = cv2.morphologyEx(lock, cv2.MORPH_CLOSE,
                                               np.ones((1, span*2+1), np.uint8))
-                    occupied |= joined.astype(bool) & (yy < y0+2.72*fh) & band
-                # Smoothly bridge upper back hair down behind the shoulders/upper torso
-                # to the lower long locks without a neck pinch or sharp shoulder ledge.
-                y_upper = max(0, int(y0 + 1.15*fh))
-                y_waist = min(fg.shape[0], int(y0 + 2.25*fh))
-                cx = x0 + fw / 2.0
-                inner_limit = int(y0 + 3.10*fh)
-                inner_vis = (visible & (yy >= y_upper) & (yy < inner_limit)
-                             & (np.abs(xx - cx) <= 1.35*fw))
+                    occupied |= joined.astype(bool) & (yy < y0+2.72*fh) & band & fg
+                # Keep the shoulder bridge behind the trunk. The outer strands
+                # have their own local backing and must not set the trunk width.
+                torso = np.zeros_like(fg)
+                for tk in ("outer_front", "torso_chest"):
+                    if tk in masks:
+                        torso |= masks[tk]
+                if not torso.any():
+                    torso = np.broadcast_to(np.abs(xx-x0-fw/2) <= .55*fw, fg.shape).copy()
+                for ak in arm_keys:
+                    torso &= ~masks[ak]
+                shoulders = (yy >= y_upper) & (yy < y_elbow)
+                occupied &= visible | ~shoulders | torso
+                y_waist = int(y0 + 2.25*fh)
+                inner_vis = (visible & (yy >= y_upper) & (yy < y0 + 3.10*fh)
+                             & (np.abs(xx-x0-fw/2) <= 1.35*fw))
                 inner_rows = np.flatnonzero(inner_vis.any(axis=1))
                 if inner_rows.size:
-                    inner_bottom = int(inner_rows[-1])
-                    end = min(inner_limit, inner_bottom + max(16, int(.12*fh)))
-                    y_waist = min(fg.shape[0], max(y_waist, end))
-                sample_end = min(fg.shape[0], max(int(y0 + 2.60*fh), y_waist))
-                lo_band = long_lock & (yy < sample_end)
-                lo_rows = np.flatnonzero(lo_band.any(axis=1))
-                if lo_rows.size or inner_rows.size:
-                    # Anchor tightly at neck width so shoulder corners stay tucked on head tilt.
-                    up_l, up_r = int(x0 - .22*fw), int(x0 + 1.22*fw)
-                    ly_pts, lx_pts = [y_upper], [up_l]
-                    ry_pts, rx_pts = [y_upper], [up_r]
-                    start = int(lo_rows[0]) if lo_rows.size else sample_end
-                    for row in range(start, sample_end, 4*scale):
-                        xs = np.flatnonzero(lo_band[row])
-                        lxs, rxs = xs[xs < cx], xs[xs >= cx]
-                        if lxs.size >= max(4, 2*scale):
-                            ly_pts.append(row)
-                            lx_pts.append(int(lxs[0]))
-                        if rxs.size >= max(4, 2*scale):
-                            ry_pts.append(row)
-                            rx_pts.append(int(rxs[-1]))
-                    if inner_rows.size or (len(ly_pts) >= 2 and len(ry_pts) >= 2):
-                        ys_b = np.arange(y_upper, y_waist)
-                        l_env = np.minimum.accumulate(np.interp(ys_b, ly_pts, lx_pts))
-                        r_env = np.maximum.accumulate(np.interp(ys_b, ry_pts, rx_pts))
-                        # Interpolate out to thin inner strands even between sampled rows.
-                        if inner_rows.size:
-                            rows = inner_vis[inner_rows]
-                            left = rows.argmax(axis=1)
-                            right = fg.shape[1] - 1 - rows[:, ::-1].argmax(axis=1)
-                            anchors = np.r_[y_upper, inner_rows]
-                            l_env = np.minimum(l_env, np.interp(ys_b, anchors, np.r_[up_l, left]))
-                            r_env = np.maximum(r_env, np.interp(ys_b, anchors, np.r_[up_r, right]))
-                        cols = np.arange(fg.shape[1])[None, :]
-                        span_mask = (cols >= l_env[:, None]) & (cols <= r_env[:, None])
-                        occupied[y_upper:y_waist] |= span_mask & fg[y_upper:y_waist]
+                    y_waist = max(y_waist, int(inner_rows[-1]) + max(16, int(.12*fh)))
+                if torso.any() and (inner_rows.size or long_lock.any() or "waist_ribbon" in masks):
+                    occupied |= torso & fg & shoulders
+                    _bridge_waist(occupied, torso, lock_edges, fg, x0 + fw/2, fh, y_elbow, y_waist)
         if k == "torso_chest" and "outer_front" in masks:
             overlap = masks["outer_front"] & fg
             occupied |= _grow(occupied, 3*scale) & overlap
@@ -962,7 +982,7 @@ def rebuild_parts(layers, ref):
             tuck = cv2.dilate(occupied.astype(np.uint8), np.ones((up+1, 1), np.uint8), anchor=(0, up))
             occupied |= tuck.astype(bool) & fg
         if distinct and k == "hair_crown" and front_hair_backing is not None:
-            occupied |= front_hair_backing
+            occupied = visible | front_hair_backing
         if distinct and k in locks and "hairpins" in masks:
             pin_near = masks["hairpins"] & _grow(occupied, 4*scale)
             occupied |= pin_near
@@ -973,8 +993,26 @@ def rebuild_parts(layers, ref):
         occupied &= visible | (matte == 255)
         if k == "hair_crown":
             _fill_pinholes(occupied, matte == 255, max(250, 80 * scale * scale))
+            if front_hair_backing is not None:
+                lock_union = np.zeros_like(fg)
+                for lk in (*locks, "temple_l", "temple_r"):
+                    if lk in masks:
+                        lock_union |= masks[lk]
+                locks_only = lock_union & ~visible & ~center_keep
+                occupied &= ~(locks_only & ~_grow(visible | center_keep, 4*scale))
+                if occupied.any():
+                    box = _bounds(occupied)
+                    _, labels, stats, _ = cv2.connectedComponentsWithStats(
+                        occupied[box].astype(np.uint8))
+                    keep = stats[:, cv2.CC_STAT_AREA] >= max(128, 32*scale*scale)
+                    keep[1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])] = True
+                    keep[labels[visible[box]]] = True
+                    keep[0] = False
+                    occupied[box] &= keep[labels]
         elif k == "hair_back":
             _fill_pinholes(occupied, matte == 255, max(400, 120 * scale * scale))
+            if distinct:
+                occupied &= visible | ~shoulders | torso
         elif k in ("bangs_center", "side_hair_l", "side_hair_r"):
             allowed = ~face | hair_like
             _fill_pinholes(occupied, (matte == 255) & allowed, max(64, 16 * scale * scale))

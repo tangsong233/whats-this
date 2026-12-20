@@ -284,3 +284,16 @@ def test_bad_crop_leaves_no_package(source, tmp_path):
     with pytest.raises(ValueError, match="face_box"):
         package_vts_bundle(source, out, face_box=[10, 20, 0, 40])
     assert not list(out.iterdir())
+
+
+def test_icon_without_face_keeps_opaque_edges(workspace):
+    from wt_live2d.rigging.vts_packager import _icon
+
+    source = workspace / "full.png"
+    dest = workspace / "icon.png"
+    for size in ((320, 640), (640, 320), (321, 321)):
+        Image.new("RGBA", size, "blue").save(source)
+        _icon(source, None, dest)
+        with Image.open(dest) as icon:
+            assert icon.size == (512, 512)
+            assert icon.getchannel("A").getextrema() == (255, 255)

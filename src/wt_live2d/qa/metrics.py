@@ -126,7 +126,58 @@ def measure_stray_specks(rgba: np.ndarray, *, alpha_threshold: int = 16,
     return int(small.sum()), int(areas[small].sum())
 
 
-def _measure(metric, frame, cfg, content=None):
+def _interior_components(background):
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(background.astype(np.uint8))
+    interior = np.ones(count, dtype=bool)
+    interior[0] = False
+    interior[labels[[0, -1], :]] = False
+    interior[labels[:, [0, -1]]] = False
+    return labels, stats, interior
+
+
+def _reference_cavities(content):
+    labels, stats, interior = _interior_components(~content)
+    h, w = content.shape
+    radius = max(12, min(48, min(w, h) // 24))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*radius+1,)*2)
+    cavities = []
+    for index in np.flatnonzero(interior):
+        x, y, width, height, area = map(int, stats[index])
+        roi = np.s_[max(0, y-radius):y+height+radius, max(0, x-radius):x+width+radius]
+        near = cv2.dilate((labels[roi] == index).view(np.uint8), kernel)
+        cavities.append((roi, near.astype(bool), area))
+    return cavities
+
+
+def _motion_holes(labels, stats, interior, cavities):
+    # Each reference cavity joins all the frame components in its reach.
+    # Track a signed area per cluster so splits and merges spend each credit once.
+    balance = stats[:, cv2.CC_STAT_AREA].astype(np.int64)
+    parent = np.arange(len(balance))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for roi, near, area in cavities:
+        hits = np.unique(labels[roi][near])
+        hits = hits[interior[hits]]
+        if not hits.size:
+            continue
+        group = root(hits[0])
+        balance[group] -= area
+        for hit in hits[1:]:
+            other = root(hit)
+            if other != group:
+                parent[other] = group
+                balance[group] += balance[other]
+                balance[other] = 0
+    return int(np.maximum(balance[interior], 0).sum())
+
+
+def _measure(metric, frame, cfg, content=None, cavities=None):
     pixels = np.asarray(frame)
     alpha = pixels[:, :, 3]
     fg = alpha > 16
@@ -144,17 +195,14 @@ def _measure(metric, frame, cfg, content=None):
             f"stray_specks: {metric.stray_speck_count} specks ({metric.stray_speck_pixels} px)")
     if metric.alpha_ratio < cfg.min_alpha_ratio:
         metric.failures.append("alpha_ratio below minimum")
-    count, labels = cv2.connectedComponents((~fg).astype(np.uint8))
-    interior = np.ones(count, dtype=bool)
-    interior[0] = False
-    interior[labels[[0, -1], :]] = False
-    interior[labels[:, [0, -1]]] = False
-    holes_mask = interior[labels]
-    if content is not None:
-        # Transparent gaps that the reference also leaves empty (between the legs,
-        # inside a hair loop) are legitimate; only missing artwork is a hole.
-        holes_mask &= content
-    holes = int(holes_mask.sum())
+    labels, stats, interior = _interior_components(~fg)
+    if cavities is not None:
+        holes = _motion_holes(labels, stats, interior, cavities)
+    else:
+        holes_mask = interior[labels]
+        if content is not None:
+            holes_mask &= content
+        holes = int(holes_mask.sum())
     metric.interior_hole_pixels = holes
     metric.interior_hole_ratio = holes / max(1, int(fg.sum()) + holes)
     if metric.interior_hole_ratio > cfg.max_interior_hole_ratio:
@@ -178,6 +226,7 @@ def inspect_pose_renders(render_paths, *, config: QAConfig | None = None,
         with Image.open(reference_image_path) as source:
             reference = source.convert("RGBA")
     contents = {}
+    cavities = {}
     results = []
     for i, (path, frame, error) in enumerate(_frames(paths, len(names), grid_columns)):
         name = names[i] if i < len(names) else Path(path).stem
@@ -193,7 +242,12 @@ def inspect_pose_renders(render_paths, *, config: QAConfig | None = None,
                     scaled = reference.resize(frame.size, Image.Resampling.LANCZOS)
                     contents[frame.size] = _reference_content(scaled)
                 content = contents[frame.size]
-            _measure(metric, frame, cfg, content)
+            if content is not None and i != neutral:
+                if frame.size not in cavities:
+                    cavities[frame.size] = _reference_cavities(content)
+                _measure(metric, frame, cfg, content, cavities[frame.size])
+            else:
+                _measure(metric, frame, cfg, content)
             if reference is not None and i == neutral:
                 metric.neutral_mae = _neutral_error(frame, reference)
                 if metric.neutral_mae > cfg.max_neutral_mae:

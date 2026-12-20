@@ -841,3 +841,108 @@ def test_pipeline_fragment_inflation(tmp_path, monkeypatch, count, flag):
     assert checks["max_layer_components"] == count
     assert bool(checks["fragmented_layers"]) is flag
     assert not audit_layers_pre_rig(rebuilt, ref)["structure_checks"]["fragmented_layers"]
+
+
+def test_crown_trims_buried_temple_wings():
+    layers, src = fixture_layers()
+    hair = [132, 142, 197]
+    _put(layers, src, "hair_crown", np.s_[7:32, 7:73], hair)
+    _put(layers, src, "bangs_center", np.s_[13:30, 32:48], hair)
+    _put(layers, src, "hairpins", np.s_[15:21, 36:44], [190, 40, 40])
+    for side, x in (("l", 7), ("r", 53)):
+        _put(layers, src, "side_hair_"+side, np.s_[19:42, x:x+20], hair)
+    parts, _ = rebuild_parts(layers, src)
+    crown = next(p.rgba[..., 3] for p in parts if "hair_crown" in p.spec.id)
+    assert crown[13:30, 32:48].all()
+    for x in (15, 64):
+        assert crown[12:17, x].all()
+        assert not crown[17:30, x].any()
+    assert audit_layers_pre_rig(parts)["imprint_pairs"] == []
+    np.testing.assert_array_equal(composite(parts, src)[8:32, 8:72], src[8:32, 8:72])
+
+
+@pytest.mark.parametrize("seen_width", [3, 4, 32])
+def test_back_donors_reject_pink_and_shadow_stripes(seen_width):
+    source = np.full((64, 80, 3), [132, 142, 197], np.uint8)
+    source[24:36, :32] = [209, 115, 135]
+    source[36:42, :32] = [31, 35, 58]
+    source[:, 32:] = [245, 190, 175]
+    seen = np.zeros(source.shape[:2], bool)
+    seen[:, :seen_width] = True
+    hair = np.zeros_like(seen)
+    hair[:, :32] = True
+    empty = np.zeros_like(seen)
+    result = _synthesize_hidden_underlayer(
+        "hair_back", np.zeros((64, 80, 4), np.uint8), source, _rgb_to_lab(source),
+        seen, ~seen, 1, hair, empty, empty)
+    red, green, blue = result[:, 32:].astype(int).transpose(2, 0, 1)
+    assert (blue - red >= 58).all()
+    assert (green >= 130).all()
+
+
+def test_crown_drops_temple_pin_and_hidden_island_but_keeps_visible_tip():
+    layers, src = fixture_layers()
+    hair = [132, 142, 197]
+    crown = _put(layers, src, "hair_crown", np.s_[7:32, 24:73], hair)
+    crown[7:16, 7:17] = [*hair, 255]
+    _put(layers, src, "hat", np.s_[7:16, 7:17], [45, 52, 68])
+    crown[24:33, 7:17] = src[24:33, 7:17] = [*hair, 255]
+    _put(layers, src, "bangs_center", np.s_[13:30, 32:48], hair)
+    _put(layers, src, "side_hair_l", np.s_[43:64, 7:22], hair)
+    _put(layers, src, "side_hair_r", np.s_[19:46, 53:73], hair)
+    pin = np.s_[24:30, 60:69]
+    _put(layers, src, "hairpins", pin, [190, 40, 40])
+    parts = _parts(layers, src)
+    alpha = parts["hair_crown"][..., 3]
+    assert not alpha[pin].any()
+    assert parts["side_hair_r"][..., 3][pin].all()
+    assert not alpha[7:16, 7:17].any()
+    assert alpha[24:33, 7:17].all()
+
+
+@pytest.mark.parametrize("strands,hem", [(False, 205), (True, 205), (True, 130)])
+def test_back_bridge_excludes_sleeves_and_rounds_off(strands, hem):
+    layers, src = fixture_layers()
+    src = np.pad(src, ((0, 180), (45, 45), (0, 0)))
+    for item in layers:
+        item.rgba = np.pad(item.rgba, ((0, 180), (45, 45), (0, 0)))
+    hair = [132, 142, 197]
+    src[6:205, 33:137, 3] = 255
+    src[6:74, 33:51] = src[6:74, 119:137] = [*hair, 255]
+    layers[0].rgba[6:74, 33:137] = [*hair, 255]
+    coat = _put(layers, src, "outer_front", np.s_[74:hem, 33:137], [75, 92, 105])
+    if not strands:
+        # A visible inner lock calls for trunk backing without crossing either sleeve.
+        coat[128:140, 80:90] = 0
+        src[128:140, 80:90] = [*hair, 255]
+    if hem < 205:
+        ribbon = _put(layers, src, "waist_ribbon", np.s_[hem:155, 55:115], [160, 65, 92])
+        # A high-contrast ink edge would be hardened during reconstruction.
+        ribbon[154, 55:115, :3] = src[154, 55:115, :3] = [122, 132, 183]
+        ribbon[154, 55:115, 3] = 128
+        _put(layers, src, "skirt_front", np.s_[155:205, 55:115], [54, 63, 80])
+    for side, x, sleeve, strand in (("l", 33, 33, 15), ("r", 119, 115, 137)):
+        _put(layers, src, "side_hair_"+side, np.s_[10:70, x:x+10], hair)
+        _put(layers, src, "arm_"+side+"_upper", np.s_[74:205, sleeve:sleeve+22], [30, 45, 60])
+        if strands:
+            src[135:205, strand:strand+18] = [*hair, 255]
+    parts, _ = rebuild_parts(layers, src)
+    back = next(p.rgba[..., 3] for p in parts if "hair_back" in p.spec.id)
+    audit = audit_layers_pre_rig(parts, src)
+    assert audit["total_far_stray_pixels"] == 0
+    assert audit["structure_checks"]["semi_ring_leak_pixels"] == 0
+    if hem < 205:
+        assert (back[hem:155, 55:115] == 255).all()
+        alpha = next(p.rgba[..., 3] for p in parts if "waist_ribbon" in p.spec.id)
+        assert (alpha[154, 55:115] == 128).all()
+    assert back[96:145, 60:110].all()
+    upper, elbow = int(6 + 1.15*68), int(6 + 1.75*68)
+    end = elbow if strands else 205
+    assert not back[upper:end, 33:55].any()
+    assert not back[upper:end, 115:137].any()
+    if strands:
+        assert back[135:145, 15:155].all()
+        assert cv2.connectedComponents((back > 0).astype(np.uint8))[0] == 2
+        assert not back[elbow:135, :33].any()
+        assert not back[elbow:135, 137:].any()
+    assert np.flatnonzero(back[:, 85])[-1] > np.flatnonzero(back[:, 60])[-1]

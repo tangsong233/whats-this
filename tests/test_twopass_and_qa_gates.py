@@ -243,3 +243,20 @@ def test_edge_audit_uses_neutral_grid_cell(workspace):
     with Image.open(report.edge_sheet_path) as sheet:
         assert sheet.getpixel((0, 0)) == (17, 21, 28)
         assert sheet.getpixel((120, 0)) == (0, 0, 255)
+
+
+@pytest.mark.parametrize("face", [[900, 800, 1200, 1100], [-1, 20, 40, 50], [30, 20, 30, 50]])
+def test_edge_audit_rejects_invalid_unscaled_face(workspace, face):
+    from wt_live2d.qa.qa_loop import _edge_audit
+
+    path = workspace / "neutral.png"
+    image = Image.new("RGBA", (300, 300))
+    image.paste("blue", (40, 30, 210, 260))
+    image.save(path)
+    record = SimpleNamespace(render_paths=[path], pose_metrics=inspect_pose_renders([path]))
+    expected = build_qa_edge_sheet(path, workspace / "outline.png")
+    actual = _edge_audit(record, workspace, SimpleNamespace(regions={"face": face}), None)
+    assert actual.read_bytes() == expected.read_bytes()
+    with Image.open(actual) as sheet:
+        top = sheet.crop((0, 0, sheet.width, sheet.height//2))
+        assert any(color == (0, 0, 255) for _, color in top.getcolors())

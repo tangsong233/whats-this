@@ -1,18 +1,20 @@
 import time
 
+import cv2
 import numpy as np
 import pytest
 from PIL import Image
 
 from wt_live2d.orchestrator.pipeline import run_refine_pipeline
 from wt_live2d.postprocess.edge_cleaner import (
-    build_simple_point_lut, refine_layer_edges_topology_safe, render_dual_backdrop_tile,
+    build_simple_point_lut, prune_isolated_specks, refine_layer_edges_topology_safe,
+    render_dual_backdrop_tile,
     solve_reference_matte,
 )
 from wt_live2d.postprocess.pixel_restorer import Layer, composite
 from wt_live2d.schema.project import LayerManifest, LayerSpec, PostprocessReport
 from wt_live2d.splitters.image_ops import chroma_key_to_rgba
-from wt_live2d.splitters.source_parts import rebuild_parts
+from wt_live2d.splitters.source_parts import _fill_pinholes, rebuild_parts
 
 
 def paint(coverage, ink, background):
@@ -265,3 +267,175 @@ def test_large_image():
     elapsed = time.perf_counter()-start
     assert meta["semi_alpha_pixels"] > 750 and out.shape == src.shape
     assert elapsed < 5
+
+
+def _add_part(layers, src, name):
+    i = len(layers)
+    spec = LayerSpec(id=f"{i:03}_{name}", name=name, image_path=name+".png", z_index=i)
+    data = np.zeros_like(src)
+    layers.append(Layer(spec, data))
+    return data
+
+
+def test_extra_background_reuses_light_edge_fit():
+    coverage = np.zeros((64, 64))
+    coverage[5:59, 5:59] = 1
+    pocket = np.zeros_like(coverage, bool)
+    pocket[22:42, 22:42] = True
+    coverage[pocket] = 0
+    coverage[22:42, 19:22] = [.75, .50, .25]
+    ink = (35, 55, 75)
+    src = paint(coverage, ink, 255)
+    src[30, 22, :3] = [242, 243, 244]
+    original = solve_reference_matte(src)
+    for default, explicit in zip(original, solve_reference_matte(src, extra_bg=None)):
+        np.testing.assert_equal(default, explicit)
+    assert (original[0][pocket] == 255).all()
+    alpha, rgb, _ = solve_reference_matte(src, extra_bg=pocket, edge_band=3)
+    assert not alpha[pocket].any()
+    np.testing.assert_allclose(alpha[32, 19:22], [191, 128, 64], atol=1)
+    assert np.abs(rgb[32, 19:22].astype(int) - ink).max() <= 1
+    with pytest.raises(ValueError, match="extra_bg"):
+        solve_reference_matte(src, extra_bg=pocket[:-1])
+    src[0, 0, 3] = 0
+    np.testing.assert_array_equal(solve_reference_matte(src, extra_bg=pocket)[0], src[..., 3])
+
+
+def test_enclosed_white_pockets_and_covered_whites():
+    layers, src = character()
+    arm = _add_part(layers, src, "arm_l_upper")
+    arm[34:80, 16:38] = 255
+    pockets = np.zeros(src.shape[:2], bool)
+    pockets[38:46, 21:29] = True
+    pockets[46:48, 29:31] = True  # diagonal contact is separate
+    for layer in layers:
+        layer.rgba[pockets] = 0
+    arm[38:40, 21:29] = 255  # exactly 25% covered
+    src[pockets] = 255
+    layers[6].rgba.fill(0)
+    layers[6].rgba[55:60, 73:78] = 255
+    src[55:60, 45:50] = 255
+    src[65:70, 22:27] = 255
+    src[72:75, 22:25] = 255
+    parts, info = rebuild_parts(layers, src)
+    assert (info["enclosed_bg_pockets"], info["enclosed_bg_pixels"]) == (2, 68)
+    assert all(not p.rgba[pockets, 3].any() for p in parts if p.spec.visible)
+    by_name = {p.spec.name: p.rgba for p in parts}
+    assert (by_name["sclera_l"][55:60, 45:50] == 255).all()
+    assert (by_name["arm_l_upper"][65:70, 22:27] == 255).all()
+    assert (by_name["arm_l_upper"][72:75, 22:25] == 255).all()
+
+
+def test_inner_hair_below_waist_and_pinholes():
+    layers, src = character()
+    src[8:87, 16:84, :3] = [235, 175, 140]
+    back, face = layers[0].rgba, layers[1].rgba
+    back.fill(0)
+    face.fill(0)
+    face[20:40, 28:68] = 255
+    torso = _add_part(layers, src, "torso_chest")
+    torso[8:87, 15:84] = 255
+    # Keep the torso below the individual front hair layers.
+    layers.insert(1, layers.pop())
+    back[10:33, 21:75] = 255
+    back[70:76, 16:20] = 255
+    torso[70:76, 16:20] = 0
+    src[70:76, 16:20, :3] = [65, 85, 160]
+    pocket = np.s_[60:66, 40:46]
+    torso[pocket] = 0
+    src[pocket] = 255
+    crown = _add_part(layers, src, "hair_crown")
+    crown[9:19, 26:70] = 255
+    bangs = next(l.rgba for l in layers if l.spec.name == "bangs_center")
+    bangs.fill(0)
+    bangs[21:39, 39:57] = 255
+    for name, x in (("side_hair_l", 28), ("side_hair_r", 58)):
+        lock = _add_part(layers, src, name)
+        lock[20:40, x:x+10] = 255
+        src[20:40, x:x+10, :3] = [65, 85, 160]
+        lock[33:35, x+3:x+5] = 0
+    src[21:39, 39:57, :3] = [65, 85, 160]
+    src[32:36, 50:53, :3] = [235, 175, 140]
+    bangs[33:35, 43:45] = 0
+    crown[12:14, 33:35] = 0
+    back[18:20, 45:47] = 0
+    parts, info = rebuild_parts(layers, src)
+    assert info["cool_hair"] and info["enclosed_bg_pixels"] == 36
+    alpha = {p.spec.name: p.rgba[..., 3] for p in parts}
+    hair = alpha["hair_back"]
+    assert cv2.connectedComponents((hair > 0).astype(np.uint8))[0] - 1 == 1
+    assert (hair[65:76, 24:38] == 255).all() and (hair[70:76, 16:20] == 255).all()
+    assert not hair[pocket].any() and not hair[:, :15].any()
+    for name, y, x in (("hair_back", 18, 45), ("hair_crown", 12, 33),
+                       ("bangs_center", 33, 43), ("side_hair_l", 33, 31),
+                       ("side_hair_r", 33, 61)):
+        assert (alpha[name][y:y+2, x:x+2] == 255).all(), name
+    assert not alpha["bangs_center"][32:36, 50:53].any()
+
+
+def test_owner_reassignment_and_unbacked_island():
+    layers, src = character()
+    src = np.pad(src, ((0, 140), (0, 140), (0, 0)), constant_values=255)
+    for layer in layers:
+        layer.rgba = np.pad(layer.rgba, ((0, 140), (0, 140), (0, 0)))
+    src[100:220, 10:220] = [140, 85, 60, 255]
+    arm = _add_part(layers, src, "arm_l_upper")
+    host = _add_part(layers, src, "torso_chest")
+    arm[100:220, 120:220] = 255
+    arm[130:132, 40:43] = 255  # detached six-pixel speck
+    arm[130:132, 80:120] = 255
+    host[100:220, 10:120] = 255
+    host[130:132, 40:43] = 0
+    host[130:132, 80:83] = 0  # same size, but connected under the torso
+    src[95:97, 150:153] = [140, 85, 60, 255]  # no neighbour and no backing
+    parts, info = rebuild_parts(layers, src)
+    by_name = {p.spec.name: p.rgba for p in parts}
+    assert not by_name["arm_l_upper"][130:132, 40:43, 3].any()
+    assert (by_name["torso_chest"][130:132, 40:43, 3] == 255).all()
+    assert (by_name["arm_l_upper"][130:132, 80:83, 3] == 255).all()
+    assert not by_name["torso_chest"][130:132, 80:83, 3].any()
+    assert (by_name["arm_l_upper"][95:97, 150:153, 3] == 255).all()
+    assert info["edge_defringe"]["specks_removed_pixels"] == 6
+    assert info["enclosed_bg_pockets"] == info["enclosed_bg_pixels"] == 0
+    np.testing.assert_array_equal(composite(parts, src)[..., 3], solve_reference_matte(src)[0])
+
+
+def test_pinholes_require_whole_allowed_interior():
+    mask = np.ones((18, 22), bool)
+    mask[:2, :2] = False
+    mask[2:4, 2:4] = False  # only diagonal contact with exterior
+    mask[6:8, 6:8] = False
+    mask[10:12, 10:13] = False
+    allowed = np.ones_like(mask)
+    allowed[6, 6] = False
+    expected = mask.copy()
+    expected[2:4, 2:4] = True
+    _fill_pinholes(mask, allowed, 4)
+    np.testing.assert_array_equal(mask, expected)
+
+
+def test_warm_bangs_keep_face_open():
+    layers, src = character()
+    bangs = layers[-1].rgba
+    bangs[20:23, 41:44] = 0
+    src[20:23, 41:44, :3] = [235, 175, 140]
+    parts, info = rebuild_parts(layers, src)
+    assert not info["cool_hair"]
+    fringe = next(p.rgba for p in parts if p.spec.name == "bangs_center")
+    assert not fringe[20:23, 41:44, 3].any()
+    face = next(p.rgba for p in parts if p.spec.name == "face_base")
+    assert (face[20:23, 41:44, 3] == 255).all()
+    np.testing.assert_array_equal(composite(parts, src)[20:23, 41:44], src[20:23, 41:44])
+
+
+def test_post_prune_protects_entire_mixed_island():
+    image = np.zeros((120, 120, 4), np.uint8)
+    image[:100, :100] = 255
+    image[110, 10:16] = 255
+    image[110, 30:36] = 255
+    protected = np.zeros(image.shape[:2], bool)
+    protected[110, 12] = True
+    out, stats = prune_isolated_specks(image, protected=protected, min_main_area=4000)
+    assert stats == {"removed_components": 1, "removed_pixels": 6}
+    assert (out[110, 10:16] == 255).all()
+    assert not out[110, 30:36].any()

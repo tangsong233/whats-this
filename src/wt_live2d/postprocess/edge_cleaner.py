@@ -7,22 +7,35 @@ FINE_PARTS = ("lash_", "brow_", "hairpins", "eye_hl_", "mouth_", "blush", "ear_"
               "hat", "back_acc", "iris_", "sclera_", "nose", "ahoge")
 
 
-def _remove_specks(target, mask, limit, relative, min_main_area):
-    """Remove whole islands in-place from either an ownership mask or an RGBA copy."""
-    empty = {"removed_components": 0, "removed_pixels": 0}
+def _speck_candidates(mask, limit, relative, min_main_area):
     x, y, w, h = cv2.boundingRect(mask.astype(np.uint8))
     if w * h < max(1, min_main_area):
-        return empty
+        return None
     roi = np.s_[y:y+h, x:x+w]
     n, labels, stats, _ = cv2.connectedComponentsWithStats(mask[roi].astype(np.uint8), connectivity=8)
     if n <= 2:
-        return empty
+        return None
     areas = stats[:, cv2.CC_STAT_AREA]
     main = 1 + areas[1:].argmax()
     if areas[main] < min_main_area:
-        return empty
+        return None
     remove = (areas <= limit) & (areas < areas[main] * relative)
     remove[[0, main]] = False
+    if remove.any():
+        return roi, labels, stats, remove
+    return None
+
+
+def _remove_specks(target, mask, limit, relative, min_main_area, protected=None):
+    """Remove whole islands in-place from either an ownership mask or an RGBA copy."""
+    empty = {"removed_components": 0, "removed_pixels": 0}
+    candidates = _speck_candidates(mask, limit, relative, min_main_area)
+    if candidates is None:
+        return empty
+    roi, labels, stats, remove = candidates
+    areas = stats[:, cv2.CC_STAT_AREA]
+    if protected is not None:
+        remove[labels[protected[roi]]] = False
     if remove.any():
         target[roi][remove[labels]] = 0
     return {"removed_components": int(remove.sum()), "removed_pixels": int(areas[remove].sum())}
@@ -30,11 +43,12 @@ def _remove_specks(target, mask, limit, relative, min_main_area):
 
 def prune_isolated_specks(rgba: np.ndarray, *, min_area: int = 16, max_rel_area: float = .002,
                           alpha_threshold: int = 16, max_area: int | None = None,
-                          min_main_area: int = 0) -> tuple[np.ndarray, dict]:
-    """Keep islands meeting either the absolute or relative size threshold."""
+                          min_main_area: int = 0,
+                          protected: np.ndarray | None = None) -> tuple[np.ndarray, dict]:
+    """Keep islands meeting either size threshold or touching a protected pixel."""
     out = rgba.copy()
     limit = min_area - 1 if max_area is None else max_area
-    stats = _remove_specks(out, rgba[..., 3] > alpha_threshold, limit, max_rel_area, min_main_area)
+    stats = _remove_specks(out, rgba[..., 3] > alpha_threshold, limit, max_rel_area, min_main_area, protected)
     return out, stats
 
 
@@ -186,7 +200,7 @@ def _backdrop(samples):
     return bg, np.percentile(np.abs(samples-bg).max(1), 95)
 
 
-def _light_matte(rgb, bg, bottom, edge_band, tol):
+def _light_matte(rgb, bg, bottom, edge_band, tol, extra_bg=None):
     h, w = rgb.shape[:2]
     distance = cv2.absdiff(rgb, tuple(map(float, bg))).max(2)
     # Flood from a connected exterior frame. Continue the last scanline so
@@ -198,6 +212,11 @@ def _light_matte(rgb, bg, bottom, edge_band, tol):
     frame = cv2.copyMakeBorder(free, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=1)
     cv2.floodFill(frame, None, (0, 0), 2, flags=4)
     inside = frame[1:h+1, 1:w+1] != 2
+    if extra_bg is not None:
+        extra_bg = np.asarray(extra_bg, dtype=bool)
+        if extra_bg.shape != rgb.shape[:2]:
+            raise ValueError("extra_bg shape must match the reference image")
+        inside &= ~extra_bg
     depth = cv2.distanceTransform(inside.astype(np.uint8), cv2.DIST_L2, 5)
     band = (depth <= edge_band) & (cv2.dilate(depth, np.ones((3, 3), np.uint8)) > 0)
     alpha = inside.astype(np.float32)
@@ -248,11 +267,14 @@ def _light_matte(rgb, bg, bottom, edge_band, tol):
         rgb_out[y[partial], x[partial]] = color.clip(0, 255).round()
         # Dividing a colour cast by low coverage would magnify it.
         rgb_out[y[tinted], x[tinted]] = bg + donor[tinted]
+    # The fringe fit can recover faint coverage even on the background side.
+    if extra_bg is not None:
+        alpha[extra_bg] = 0
     return np.rint(alpha*255).astype(np.uint8), rgb_out
 
 
 def solve_reference_matte(reference_rgba: np.ndarray, *, edge_band: float = 2.5,
-                          bg_tol: float = 18.0) -> tuple[np.ndarray, np.ndarray, dict]:
+                          bg_tol: float = 18.0, extra_bg: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, dict]:
     rgb = reference_rgba[..., :3]
     bottom = False
     bg = None
@@ -272,7 +294,7 @@ def solve_reference_matte(reference_rgba: np.ndarray, *, edge_band: float = 2.5,
             alpha, colors = green_matte(rgb, bg)
         elif bg.min() >= 230:
             mode = "light_backdrop"
-            alpha, colors = _light_matte(rgb, bg, bottom, edge_band, bg_tol)
+            alpha, colors = _light_matte(rgb, bg, bottom, edge_band, bg_tol, extra_bg)
         else:
             raise ValueError("Source reconstruction requires transparent, light or green background")
     return alpha, colors, dict(mode=mode, bg_rgb=None if bg is None else bg.astype(int).tolist(),

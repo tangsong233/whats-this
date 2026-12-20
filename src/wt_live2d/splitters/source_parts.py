@@ -2,7 +2,8 @@
 import cv2
 import numpy as np
 
-from ..postprocess.edge_cleaner import (FINE_PARTS, _remove_specks, prune_isolated_specks,
+from ..postprocess.edge_cleaner import (FINE_PARTS, _remove_specks, _speck_candidates,
+                                        prune_isolated_specks,
                                         refine_layer_edges_topology_safe, solve_reference_matte,
                                         summarize_edges)
 from ..postprocess.pixel_restorer import Layer
@@ -43,6 +44,67 @@ def _extend(rgb, removed):
     return cv2.GaussianBlur(colors[labels], (0, 0), max(1, min(rgb.shape[:2])/64))
 
 
+def _background_pockets(chosen, ref, fg, bg):
+    union_split = np.zeros_like(fg)
+    for layer in chosen:
+        if not _inside(_key(layer)):
+            union_split |= layer.rgba[..., 3] >= 112
+    bg = np.asarray(bg, dtype=np.int16)
+    near_bg = fg & (np.abs(ref[..., :3].astype(np.int16) - bg).max(axis=2) <= 16)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(near_bg.astype(np.uint8), connectivity=4)
+    areas = stats[:, cv2.CC_STAT_AREA]
+    covered = np.bincount(labels[near_bg & union_split], minlength=n)
+    keep = ((areas >= 16) | ((areas >= 4) & (covered == 0))) & (covered * 4 <= areas)
+    keep &= areas <= .05 * max(1, int(fg.sum()))
+    keep[0] = False
+    return keep[labels], int(keep.sum()), int(areas[keep].sum())
+
+
+def _fill_pinholes(mask, allowed, max_area):
+    """Fill only whole enclosed components in place."""
+    if not mask.any():
+        return
+    box = _bounds(mask)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(
+        (~mask[box]).astype(np.uint8), connectivity=4)
+    fill = stats[:, cv2.CC_STAT_AREA] <= max_area
+    fill[0] = False
+    fill[labels[[0, -1], :]] = False
+    fill[labels[:, [0, -1]]] = False
+    fill[labels[~allowed[box]]] = False
+    mask[box] |= fill[labels]
+
+
+def _reassign_specks(owner, index, mask):
+    candidates = _speck_candidates(owner == index, 80, .002, 4000)
+    count = pixels = 0
+    if candidates is None:
+        return count, pixels
+    roi, labels, stats, remove = candidates
+    for label in np.flatnonzero(remove):
+        x, y, w, h, size = map(int, stats[label])
+        island = labels[y:y+h, x:x+w] == label
+        x += roi[1].start
+        y += roi[0].start
+        # Include neighbours outside the bounding box of the original layer.
+        top, left = max(0, y-1), max(0, x-1)
+        patch = owner[top:y+h+1, left:x+w+1]
+        local = np.zeros(patch.shape, np.uint8)
+        local[y-top:y-top+h, x-left:x-left+w] = island
+        ring = cv2.dilate(local, np.ones((3, 3), np.uint8)).astype(bool)
+        neighbours = patch[ring & (patch != 0) & (patch != index)]
+        if neighbours.size:
+            target = int(np.bincount(neighbours).argmax())
+            # A higher layer can expose a small window into a continuous mask.
+            if target > index and np.any(mask[top:y+h+1, left:x+w+1][ring & ~local.astype(bool)]):
+                continue
+            owner[y:y+h, x:x+w][island] = target
+            mask[y:y+h, x:x+w][island] = False
+            count += 1
+            pixels += size
+    return count, pixels
+
+
 def rebuild_parts(layers, ref):
     from ..rigging.roles import classification
 
@@ -76,6 +138,13 @@ def rebuild_parts(layers, ref):
         # Avoid stacking three independent, full-width sets of teeth/tongue over the opening.
         skip.update(("mouth_teeth_upper", "mouth_teeth_lower", "mouth_tongue"))
     chosen = [l for l in layers if parts.get(_key(l)) is l and _key(l) not in skip]
+    pocket_count = pocket_pixels = 0
+    if meta.get("mode") == "light_backdrop" and meta.get("bg_rgb") is not None:
+        pockets, pocket_count, pocket_pixels = _background_pockets(chosen, ref, fg, meta["bg_rgb"])
+        if pockets.any():
+            matte, src, meta = solve_reference_matte(ref, extra_bg=pockets)
+            fg = matte > 0
+        del pockets
     masks = {}
     for l in chosen:
         key = _key(l)
@@ -214,6 +283,12 @@ def rebuild_parts(layers, ref):
         for i, l in enumerate(chosen, 1):
             if _key(l) in locks:
                 owner[(owner == i) & (yy > y0+fh) & ~cool] = back_index
+    for i, layer in enumerate(chosen, 1):
+        key = _key(layer)
+        if key in masks and not key.startswith(FINE_PARTS):
+            count, pixels = _reassign_specks(owner, i, masks[key])
+            speck_components += count
+            speck_pixels += pixels
     result = []
     edge_stats = {}
     backing = np.zeros_like(fg)
@@ -243,7 +318,7 @@ def rebuild_parts(layers, ref):
             # Keep the editable interior for the opening rig. It is not neutral artwork.
             result.append(Layer(layer.spec.model_copy(update={"visible": False}), img))
             continue
-        if k not in masks or not masks[k].any():
+        if k not in masks or (not masks[k].any() and not (owner == i).any()):
             continue
         visible = owner == i
         occupied = masks[k] | visible
@@ -277,14 +352,24 @@ def rebuild_parts(layers, ref):
                 y_upper = max(0, int(y0 + 1.15*fh))
                 y_waist = min(fg.shape[0], int(y0 + 2.25*fh))
                 cx = x0 + fw / 2.0
-                lo_band = (long_lock & (yy < y0 + 2.55*fh))
+                inner_limit = int(y0 + 3.10*fh)
+                inner_vis = (visible & (yy >= y_upper) & (yy < inner_limit)
+                             & (np.abs(xx - cx) <= 1.35*fw))
+                inner_rows = np.flatnonzero(inner_vis.any(axis=1))
+                if inner_rows.size:
+                    inner_bottom = int(inner_rows[-1])
+                    end = min(inner_limit, inner_bottom + max(16, int(.12*fh)))
+                    y_waist = min(fg.shape[0], max(y_waist, end))
+                sample_end = min(fg.shape[0], max(int(y0 + 2.60*fh), y_waist))
+                lo_band = long_lock & (yy < sample_end)
                 lo_rows = np.flatnonzero(lo_band.any(axis=1))
-                if lo_rows.size:
+                if lo_rows.size or inner_rows.size:
                     # Anchor tightly at neck width so shoulder corners stay tucked on head tilt.
                     up_l, up_r = int(x0 - .22*fw), int(x0 + 1.22*fw)
                     ly_pts, lx_pts = [y_upper], [up_l]
                     ry_pts, rx_pts = [y_upper], [up_r]
-                    for row in range(int(lo_rows[0]), min(fg.shape[0], int(y0 + 2.60*fh)), max(4, scale*4)):
+                    start = int(lo_rows[0]) if lo_rows.size else sample_end
+                    for row in range(start, sample_end, 4*scale):
                         xs = np.flatnonzero(lo_band[row])
                         lxs, rxs = xs[xs < cx], xs[xs >= cx]
                         if lxs.size >= max(4, 2*scale):
@@ -293,10 +378,18 @@ def rebuild_parts(layers, ref):
                         if rxs.size >= max(4, 2*scale):
                             ry_pts.append(row)
                             rx_pts.append(int(rxs[-1]))
-                    if len(ly_pts) >= 2 and len(ry_pts) >= 2:
+                    if inner_rows.size or (len(ly_pts) >= 2 and len(ry_pts) >= 2):
                         ys_b = np.arange(y_upper, y_waist)
                         l_env = np.minimum.accumulate(np.interp(ys_b, ly_pts, lx_pts))
                         r_env = np.maximum.accumulate(np.interp(ys_b, ry_pts, rx_pts))
+                        # Interpolate out to thin inner strands even between sampled rows.
+                        if inner_rows.size:
+                            rows = inner_vis[inner_rows]
+                            left = rows.argmax(axis=1)
+                            right = fg.shape[1] - 1 - rows[:, ::-1].argmax(axis=1)
+                            anchors = np.r_[y_upper, inner_rows]
+                            l_env = np.minimum(l_env, np.interp(ys_b, anchors, np.r_[up_l, left]))
+                            r_env = np.maximum(r_env, np.interp(ys_b, anchors, np.r_[up_r, right]))
                         cols = np.arange(fg.shape[1])[None, :]
                         span_mask = (cols >= l_env[:, None]) & (cols <= r_env[:, None])
                         occupied[y_upper:y_waist] |= span_mask & fg[y_upper:y_waist]
@@ -316,6 +409,13 @@ def rebuild_parts(layers, ref):
         # Occlusion is meaningful only behind solid source pixels. A second
         # backing under the silhouette would compound its fractional opacity.
         occupied &= visible | (matte == 255)
+        if k == "hair_crown":
+            _fill_pinholes(occupied, matte == 255, max(250, 80 * scale * scale))
+        elif k == "hair_back":
+            _fill_pinholes(occupied, matte == 255, max(400, 120 * scale * scale))
+        elif k in ("bangs_center", "side_hair_l", "side_hair_r"):
+            allowed = ~face | (blue > -10) if cool_hair else ~face
+            _fill_pinholes(occupied, (matte == 255) & allowed, max(64, 16 * scale * scale))
         if not occupied.any():
             continue
         area = _bounds(occupied, 8)
@@ -390,7 +490,8 @@ def rebuild_parts(layers, ref):
         tile[:] = refined
         if not k.startswith(FINE_PARTS):
             cleaned, removed = prune_isolated_specks(
-                tile, min_area=64, max_rel_area=.001, alpha_threshold=16, min_main_area=4000)
+                tile, min_area=64, max_rel_area=.001, alpha_threshold=16, min_main_area=4000,
+                protected=seen & ~backing[area])
             tile[:] = cleaned
             del cleaned
             speck_components += removed["removed_components"]
@@ -407,6 +508,7 @@ def rebuild_parts(layers, ref):
                               specks_removed_components=speck_components,
                               specks_removed_pixels=speck_pixels),
         "version": 1, "neutral_hidden": ["mouth_cavity"],
+        "enclosed_bg_pockets": pocket_count, "enclosed_bg_pixels": pocket_pixels,
         "cool_hair": bool(cool_hair),
         "input_layers": len(layers), "output_layers": len(result),
         "reassigned_pixels": int(holes.sum()), "foreground_pixels": int(fg.sum()),

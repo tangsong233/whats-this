@@ -44,6 +44,76 @@ def _extend(rgb, removed):
     return cv2.GaussianBlur(colors[labels], (0, 0), max(1, min(rgb.shape[:2])/64))
 
 
+def _imprint_score(a_rgb, b_rgb, mask, stride=2):
+    from ..qa.pre_rig_audit import _gradient_corr
+
+    corr, _ = _gradient_corr(a_rgb, b_rgb, mask, stride)
+    return corr if corr is not None else 0.0
+
+
+def _hair_shadow_ratio(imgs, dark_factor=0.88):
+    fallback = np.full(3, dark_factor, np.float32)
+    samples = [img.reshape(-1, 3) for img in imgs if img.size]
+    if not samples:
+        return fallback
+    rgb = np.concatenate(samples)
+    hsv = cv2.cvtColor(rgb[:, None], cv2.COLOR_RGB2HSV)[:, 0]
+    hue, sat, value = hsv.astype(np.int16).T
+    vivid = (sat > 25) & (value > 35)
+    if np.count_nonzero(vivid) < 64:
+        return fallback
+    hist = np.bincount(hue[vivid], minlength=180)
+    peak = sum(np.roll(hist, i) for i in range(-4, 5)).argmax()
+    dist = abs(hue - peak)
+    same = vivid & (np.minimum(dist, 180-dist) <= 12)
+    if np.count_nonzero(same) < 64:
+        return fallback
+    lo, mid, light, hi = np.percentile(value[same], [10, 35, 50, 90])
+    lit = np.median(rgb[same & (value >= light) & (value <= hi)], axis=0)
+    shade = np.median(rgb[same & (value >= lo) & (value <= mid)], axis=0)
+    if shade.max() >= .98*lit.max():
+        return fallback
+    return np.clip(shade / np.maximum(lit, 1), .25, 1.2).astype(np.float32)
+
+
+def _lock_shadows(tile, hidden, masks, locks, src, fg, area, sigma):
+    tone = _hair_shadow_ratio(src[masks[key] & fg] for key in ("bangs_center", *locks)
+                              if key in masks)
+    for key in locks:
+        mask = masks[key][area]
+        ov = hidden & mask
+        if np.count_nonzero(ov) < 64:
+            continue
+        box = _bounds(mask, 1)
+        weight = mask[box].astype(np.float32)
+        rgb = src[area][box] * weight[..., None]
+        col = cv2.GaussianBlur(rgb, (0, 0), sigma, borderType=cv2.BORDER_CONSTANT)
+        mass = cv2.GaussianBlur(weight, (0, 0), sigma, borderType=cv2.BORDER_CONSTANT)
+        col = col[ov[box]] / np.maximum(mass[ov[box], None], 1e-6)
+        back = cv2.cvtColor(tile[ov, :3][:, None], cv2.COLOR_RGB2HSV)[:, 0]
+        lock = cv2.cvtColor(col.clip(0, 255).astype(np.uint8)[:, None], cv2.COLOR_RGB2HSV)[:, 0]
+        saturated = np.minimum(back[:, 1], lock[:, 1]) > 25
+        diff = abs(back[:, 0].astype(np.int16) - lock[:, 0])
+        if saturated.any() and np.mean(np.minimum(diff, 180-diff)[saturated] > 18) >= .30:
+            tile[ov, :3] = np.clip(col * tone, 0, 255).astype(np.uint8)
+
+
+def _backing_color(orig_tile, source, hidden, scale):
+    rgb = orig_tile[..., :3]
+    r, g, b = rgb.astype(np.int16).transpose(2, 0, 1)
+    chroma_green = (g > r+10) & (g > b+15)
+    clean = (orig_tile[..., 3] >= 160) & ~chroma_green
+    if np.count_nonzero(clean) < 64:
+        return cv2.GaussianBlur(source, (0, 0), max(4.0, scale*4.0))
+    backing = rgb.copy()
+    missing = hidden & ~clean
+    if missing.any():
+        backing[missing] = _extend(rgb, ~clean)[missing]
+    if _imprint_score(source, backing, hidden & clean, stride=max(2, scale)) > .65:
+        backing = cv2.GaussianBlur(backing, (0, 0), max(6.0, scale*8.0))
+    return backing
+
+
 def _background_pockets(chosen, ref, fg, bg):
     union_split = np.zeros_like(fg)
     for layer in chosen:
@@ -292,6 +362,7 @@ def rebuild_parts(layers, ref):
     result = []
     edge_stats = {}
     backing = np.zeros_like(fg)
+    replacements = {}
     semi_layers = 0
     for i, layer in enumerate(chosen, 1):
         k = _key(layer)
@@ -420,8 +491,8 @@ def rebuild_parts(layers, ref):
             continue
         area = _bounds(occupied, 8)
         tile, seen = img[area], visible[area]
-        original = tile[..., 3].copy()
-        # Split artwork supplies geometry only. Start even occluded pixels clean.
+        orig_tile = tile.copy()
+        original = orig_tile[..., 3]
         img.fill(0)
         local = occupied[area]
         rim = _grow(local, 2) & _grow(~local, 2)
@@ -432,6 +503,7 @@ def rebuild_parts(layers, ref):
         tile[seen, 3] = matte[area][seen]
         tile[transition, 3] = original[transition]
         tile[local, :3] = src[area][local]
+        replacement = None
         if k == "hair_back" and cool_hair:
             # Sample the shaded locks from the reference, not the discarded
             # generated back colour. Mirror each side towards the neck.
@@ -446,6 +518,15 @@ def rebuild_parts(layers, ref):
                 if fill.any():
                     painted = cool[area] & fg[area] & (src[area][..., 2] > 145)
                     tile[fill, :3] = _extend(src[area], ~painted)[fill]
+        elif k == "hair_back" and hidden.any():
+            sigma = max(4.0, scale*4.0)
+            if seen.any():
+                tile[hidden, :3] = _extend(src[area], ~seen)[hidden]
+                if locks:
+                    replacement = tile[..., :3].copy()
+                    _lock_shadows(replacement, hidden, masks, locks, src, fg, area, sigma)
+            else:
+                replacement = cv2.GaussianBlur(src[area], (0, 0), sigma)
         elif k == "face_base":
             # Inpaint only behind the actual moving masks; preserve blush and natural shading.
             skin = src[area].copy()
@@ -472,19 +553,39 @@ def rebuild_parts(layers, ref):
                     tile[hidden, :3] = soft[hidden]
         elif k.startswith("sclera_") and seen.any():
             tile[hidden, :3] = np.median(src[area][seen], axis=0)
-        elif k == "hair_crown" and cool_hair:
-            if hidden.any() and seen.any():
-                # Fill hidden forehead backing with true source front-hair artwork where
-                # available (under bangs/side locks), and extrapolate past hairpins/skin.
-                acc_occ = np.zeros(seen.shape, bool)
-                for ak in ("hairpins", "hat"):
-                    if ak in masks:
-                        acc_occ |= masks[ak][area]
-                hair_src = (seen | (occupied[area] & ~acc_occ & (blue[area] > -6)))
-                ext = _extend(src[area], ~hair_src)
-                tile[hidden, :3] = np.where((hair_src & hidden)[..., None], src[area], ext)[hidden]
+        elif k == "hair_crown" and hidden.any():
+            acc_occ = np.zeros(seen.shape, bool)
+            for ak in ("hairpins", "hat"):
+                if ak in masks:
+                    acc_occ |= masks[ak][area]
+            if seen.any():
+                donors = seen.copy()
+                if cool_hair:
+                    donors |= occupied[area] & ~acc_occ & (blue[area] > -6)
+                missing = hidden & ~donors
+                tile[missing, :3] = _extend(src[area], ~donors)[missing]
+            acc_occ = _grow(acc_occ, 3*scale)
+            hair_src = seen.copy()
+            if cool_hair:
+                hair_src |= occupied[area] & ~acc_occ & (blue[area] > -6)
+            else:
+                for key in ("bangs_center", *locks):
+                    if key in masks:
+                        hair_src |= masks[key][area] & ~acc_occ
+            ext = _extend(src[area], ~hair_src)
+            crown_fill = np.where((hair_src & hidden)[..., None], src[area], ext)
+            soft = cv2.GaussianBlur(crown_fill, (0, 0), max(5.0, scale*6.0))
+            replacement = np.clip(soft * .96, 0, 255).astype(np.uint8)
+        elif (hidden.any() and k not in ("hair_back", "face_base", "hair_crown")
+              and not k.startswith(("sclera_", *FINE_PARTS))
+              and int(seen.sum()) < max(64, int(.02 * int(local.sum())))):
+            if seen.any():
+                tile[hidden, :3] = _extend(src[area], ~seen)[hidden]
+            replacement = _backing_color(orig_tile, src[area], hidden, scale)
         elif hidden.any() and seen.any():
             tile[hidden, :3] = _extend(src[area], ~seen)[hidden]
+        if replacement is not None:
+            replacements[k] = area, hidden, replacement
         # Keep the reference contour and all hidden overlap immutable.
         refined, info = refine_layer_edges_topology_safe(tile, editable=editable)
         tile[:] = refined
@@ -502,7 +603,21 @@ def rebuild_parts(layers, ref):
         result.append(layer)
     if not any(_key(l) == "mouth_cavity" for l in result):
         raise ValueError("Missing usable mouth interior")
-    return sorted(result, key=lambda l: l.spec.z_index), {
+    result.sort(key=lambda l: l.spec.z_index)
+    # A nominally hidden donor can still show through an antialiased edge.
+    # Commit new fills only behind opaque pixels of the final, refined stack.
+    covered = np.zeros_like(fg)
+    for layer in reversed(result):
+        if not layer.spec.visible:
+            continue
+        patch = replacements.pop(_key(layer), None)
+        if patch is not None:
+            area, hidden, replacement = patch
+            tile = layer.rgba[area]
+            write = hidden & covered[area] & (tile[..., 3] > 0)
+            tile[write, :3] = replacement[write]
+        covered |= layer.rgba[..., 3] == 255
+    return result, {
         "semi_alpha_layers": semi_layers,
         "edge_defringe": dict(summarize_edges(edge_stats), reference=meta, semi_alpha_layers=semi_layers,
                               specks_removed_components=speck_components,

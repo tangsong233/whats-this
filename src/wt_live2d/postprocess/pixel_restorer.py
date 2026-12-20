@@ -13,16 +13,41 @@ class Layer:
     rgba: np.ndarray
 
 
-def composite(layers, reference):
+def composite(layers, reference, *, regions=None):
     # Premultiplied source-over with a separable blend on the overlap.
-    rgb = np.zeros(reference.shape[:2] + (3,), np.float32)
-    alpha = np.zeros_like(rgb[..., :1])
+    canvas = np.zeros(reference.shape[:2] + (4,), np.float32)
     for layer in sorted(layers, key=lambda l: l.spec.z_index):
         s = layer.spec
         if not s.visible or s.alternative:
             continue
-        src = layer.rgba[..., :3].astype(np.float32) / 255
-        a = layer.rgba[..., 3:] * np.float32(s.opacity / 255)
+        if regions is not None and id(layer) in regions:
+            area = regions[id(layer)]
+            if area is None:
+                continue
+        else:
+            x, y, w, h = cv2.boundingRect(cv2.extractChannel(layer.rgba, 3))
+            if not w:
+                continue
+            area = np.s_[y:y+h, x:x+w]
+        dst_tile = canvas[area]
+        tile = layer.rgba[area]
+        if s.blend_mode == "normal" and s.opacity == 1:
+            # Most artwork is opaque or empty. Blend only the antialiased rim.
+            channel = cv2.extractChannel(tile, 3)
+            cv2.copyTo(tile.astype(np.float32) / 255, (channel == 255).view(np.uint8), dst_tile)
+            points = cv2.findNonZero(cv2.inRange(channel, 1, 254))
+            if points is not None:
+                rim = tuple(points.reshape(-1, 2).T[::-1])
+                source = tile[rim]
+                a = source[:, 3:] * np.float32(1/255)
+                premul = source.astype(np.float32) / 255
+                premul[:, :3] *= a
+                premul[:, 3:] = a
+                dst_tile[rim] = premul + dst_tile[rim] * (1-a)
+            continue
+        rgb, alpha = dst_tile[..., :3], dst_tile[..., 3:]
+        src = tile[..., :3].astype(np.float32) / 255
+        a = tile[..., 3:] * np.float32(s.opacity / 255)
         if s.blend_mode != "normal":
             dst = np.divide(rgb, alpha, out=np.zeros_like(rgb), where=alpha > 0)
             match s.blend_mode:
@@ -35,10 +60,14 @@ def composite(layers, reference):
                 case "overlay":
                     blend = np.where(dst <= .5, 2 * src * dst, 1 - 2 * (1-src) * (1-dst))
             src = (1-alpha) * src + alpha * blend
-        rgb = src * a + rgb * (1-a)
-        alpha = a + alpha * (1-a)
-    np.divide(rgb, alpha, out=rgb, where=alpha > 0)
-    return np.rint(np.dstack((rgb, alpha)) * 255).clip(0, 255).astype(np.uint8)
+        rgb[:] = src * a + rgb * (1-a)
+        alpha[:] = a + alpha * (1-a)
+    alpha = cv2.extractChannel(canvas, 3)
+    points = cv2.findNonZero(((alpha > 0) & (alpha != 1)).view(np.uint8))
+    if points is not None:
+        translucent = tuple(points.reshape(-1, 2).T[::-1])
+        canvas[..., :3][translucent] /= alpha[translucent][:, None]
+    return cv2.convertScaleAbs(canvas, alpha=255)
 
 
 def _rgb_diff(image, reference, white_background):
@@ -134,6 +163,7 @@ def restore_layers(layers, reference, *, max_shift=None, color_tolerance=45.0):
     if max_shift < 0 or not 0 <= color_tolerance < np.inf:
         raise ValueError("invalid max_shift or color_tolerance")
     blocked = np.zeros((h, w), bool)
+    nose_mask = np.zeros_like(blocked)
     reports = []
     for layer in reversed(sorted(layers, key=lambda l: l.spec.z_index)):
         s = layer.spec
@@ -155,6 +185,10 @@ def restore_layers(layers, reference, *, max_shift=None, color_tolerance=45.0):
             core = cv2.erode((alpha >= 245).astype(np.uint8), None,
                              borderType=cv2.BORDER_CONSTANT, borderValue=0).astype(bool)
             guard = protected(blocked)
+            if s.role == "face" and nose_mask.any():
+                r = max(4, min(12, round(min(h, w)/160)))
+                kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*r+1, 2*r+1))
+                guard |= cv2.dilate(nose_mask.view(np.uint8), kernel).astype(bool)
             report.occluded_protected_pixels = int(np.count_nonzero(guard & core))
             diff = cv2.absdiff(image[..., :3], reference[..., :3])
             restore = core & ~guard & (reference[..., 3] >= 245)
@@ -163,6 +197,8 @@ def restore_layers(layers, reference, *, max_shift=None, color_tolerance=45.0):
             report.restored_pixels = int(restore.sum())
         if s.opacity > 0:
             blocked |= alpha > 0
+            if "nose" in s.id.lower() or "nose" in s.name.lower() or "鼻" in s.name:
+                nose_mask |= alpha > 0
     return reports
 
 

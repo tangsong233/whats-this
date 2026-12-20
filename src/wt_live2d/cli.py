@@ -133,9 +133,39 @@ def _generation(args):
     return 0
 
 
+def _audit_motion(args):
+    from .qa.motion_audit import audit_mesh_trace, audit_motion_contacts
+
+    def load(path):
+        return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+
+    if (args.contact_trace is None) != (args.contact_profile is None):
+        raise ValueError("--contact-trace and --contact-profile must be used together")
+    if args.mesh_trace is not None:
+        result = audit_mesh_trace(load(args.mesh_trace), min_rest_double_area=args.min_rest_area,
+                                  collapse_ratio=args.collapse_ratio)
+    else:
+        result = audit_motion_contacts(load(args.contact_trace), load(args.contact_profile))
+    report = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
+    if args.out:
+        path = Path(args.out)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(report + "\n", encoding="utf-8", newline="\n")
+    print(report)
+    return 0 if result["passed"] else 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="wt-live2d", description="Live2D split and refinement")
     commands = parser.add_subparsers(required=True, dest="command")
+    motion = commands.add_parser("audit-motion", help="audit a sampled mesh or contact trace")
+    trace = motion.add_mutually_exclusive_group(required=True)
+    trace.add_argument("--mesh-trace")
+    trace.add_argument("--contact-trace")
+    motion.add_argument("--contact-profile")
+    motion.add_argument("--min-rest-area", type=float, default=1.0)
+    motion.add_argument("--collapse-ratio", type=float, default=.05)
+    motion.add_argument("--out")
     panel = commands.add_parser("panel", help="serve the local Live2D studio")
     panel.add_argument("--host", default="127.0.0.1")
     panel.add_argument("--port", type=int, default=8780)
@@ -242,11 +272,19 @@ def main(argv=None):
     qa.add_argument("--max-border-clip", type=float, default=defaults.max_border_clip_ratio)
     qa.add_argument("--min-visual-score", type=float, default=defaults.min_visual_score)
     qa.add_argument("--fail-on-export-warnings", action="store_true")
-    args = parser.parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        if exc.code == 2 and argv[:1] == ["audit-motion"]:
+            return 1
+        raise
     if args.command in ("run", "rig"):
         args.qa = args.qa or args.qa_visual_review
     reviewer = None
     try:
+        if args.command == "audit-motion":
+            return _audit_motion(args)
         if ((args.command == "qa" and args.visual_review)
                 or (args.command == "rig" and args.qa_visual_review)):
             from .splitters.gemini_client import build_planner_client_from_env, planner_backend

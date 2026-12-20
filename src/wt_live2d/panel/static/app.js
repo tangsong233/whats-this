@@ -876,6 +876,15 @@ function reports() {
     a.className = 'link';
     $('download').append(a);
   }
+  const audit = post?.pre_rig_audit;
+  if (audit?.imprint_pairs?.length) {
+    $('mae').textContent += ' · 鬼影印子 ' + audit.imprint_pairs.length + ' 对 (max ' + audit.max_imprint_corr + ')';
+  } else if (audit?.scale > 0 && audit.max_imprint_corr != null) {
+    $('mae').textContent += ' · 鬼影 0';
+  }
+  if (audit?.structure_checks?.min_visible_texture_ratio != null) {
+    $('mae').textContent += ' · 纹理锐度 ' + audit.structure_checks.min_visible_texture_ratio;
+  }
   for (const [name, label] of [['pre_rig_cyan.png', '青底预检 ↗'], ['pre_rig_exposure.png', '露底与夹带图 ↗']]) {
     if (files.has(name)) $('download').append(link(files.get(name), label, false));
   }

@@ -73,4 +73,8 @@ class PostprocessReport(Contract):
     heatmap_after_path: str
     edge_removed_pixels: dict[str, int]
     face_clean_stats: dict[str, dict[str, int]]
+    seam_fill_pixels: dict[str, int] = Field(default_factory=dict)
+    canvas_margin_pixels: list[int] = Field(default_factory=list)
+    edge_quality: dict = Field(default_factory=dict)
+    reconstruction: dict = Field(default_factory=dict)
     psd_path: str | None

@@ -111,7 +111,7 @@ def _generation(args):
                 nine_view=args.nine_view, native_alpha=not args.chroma_fallback,
                 planner_model=planner, image_model=model, build_psd=not args.no_psd,
                 enable_edge_refine=not args.no_edge_refine, enable_face_clean=not args.no_face_clean,
-                max_shift=args.max_shift, rig=args.rig, qa=args.qa,
+                max_shift=args.max_shift, canvas_margin=args.canvas_margin, rebuild_source=args.rebuild_source, rig=args.rig, qa=args.qa,
                 qa_config=_qa_config(args.qa_visual_review),
                 rig_config=RigConfig(export_targets=_csv(args.rig_targets)) if args.rig else None)
         finally:
@@ -174,6 +174,10 @@ def main(argv=None):
         command.add_argument("--no-face-clean", action="store_true")
         command.add_argument("--no-psd", action="store_true")
         command.add_argument("--max-shift", type=int)
+        command.add_argument("--rebuild-source", action="store_true",
+                             help="reconstruct visible preset parts from a closed-mouth reference")
+        command.add_argument("--canvas-margin", type=float, default=0.0,
+                             help="transparent head-room on every side, as a fraction of the long edge")
     split.add_argument("--plan", required=True)
     split.add_argument("--backend", choices=("nb3", "nb3-grid", "seethrough"), default="nb3")
     split.add_argument("--grid-preset", choices=presets, default="core_face")
@@ -272,7 +276,7 @@ def main(argv=None):
             report = run_refine_pipeline(
                 args.manifest, args.out, enable_edge_refine=not args.no_edge_refine,
                 enable_face_clean=not args.no_face_clean, build_psd=not args.no_psd,
-                max_shift=args.max_shift,
+                max_shift=args.max_shift, canvas_margin=args.canvas_margin, rebuild_source=args.rebuild_source,
             )
             print(f"MAE {report.mae_before:.4f} -> {report.mae_after:.4f}")
         return 0

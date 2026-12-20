@@ -27,6 +27,9 @@ def test_bounds_and_roundtrip():
     assert crops == ops.compute_auto_fit_crops(white)
     assert crops.head_crop.x_norm == 235 / 512
     assert ops.compute_crop_box(crops.upper_crop, 512, 1024)[0] < 0
+    left, top, side = ops.compute_crop_box(crops.lower_crop, 512, 1024)
+    assert top >= 0 and top <= 32 + .40 * 918  # waist is covered, not only the legs
+    assert top + side >= 32 + 918 and abs(left + side / 2 - 235) <= 1
     src = np.random.default_rng(82).integers(0, 256, source.shape, dtype=np.uint8)
     box = ops.compute_crop_box(CropBox(x_norm=.5, y_norm=.5, size_norm=1.25), 512, 1024)
     assert box == (-384, -128, 1280)

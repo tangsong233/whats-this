@@ -3,9 +3,10 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from ..postprocess.edge_cleaner import clean_face_layer, refine_edges_with_matte
-from ..postprocess.pixel_restorer import Layer, composite, protected, quality, restore_layers
-from ..postprocess.psd_builder import build_layered_psd
+from ..postprocess.edge_cleaner import (clean_face_layer, refine_edges_with_matte,
+                                        refine_layer_edges_topology_safe, summarize_edges)
+from ..postprocess.pixel_restorer import Layer, composite, fill_seams, protected, quality, restore_layers
+from ..postprocess.psd_builder import build_layered_psd, staging_directory
 from ..schema.project import LayerManifest, PostprocessReport
 
 
@@ -53,31 +54,112 @@ def clean_faces(layers):
     return stats
 
 
+def pad_canvas(layers, reference, preview, pad):
+    """Add transparent head-room so rig motion is not clipped by the canvas edge."""
+    x, y = pad
+    if x < 0 or y < 0:
+        raise ValueError("canvas margin must be non-negative")
+    if not x and not y:
+        return layers, reference, preview
+    padded = [Layer(layer.spec, np.pad(layer.rgba, ((y, y), (x, x), (0, 0))))
+              for layer in layers]
+    return (padded,
+            np.pad(reference, ((y, y), (x, x), (0, 0))),
+            np.pad(preview, ((y, y), (x, x), (0, 0))))
+
+
+def feature_regions(layers):
+    regions = {}
+    for group in ("face", "eye", "mouth"):
+        boxes = [Image.fromarray(l.rgba[..., 3]).getbbox() for l in layers
+                 if l.spec.role == group and not l.spec.alternative and l.spec.visible]
+        boxes = [box for box in boxes if box]
+        if boxes:
+            regions[group] = [fn(box[i] for box in boxes) for i, fn in enumerate((min, min, max, max))]
+    return regions
+
+
+def margin_pixels(shape, margin):
+    """Per-axis border for a canvas of shape (H, W, ...); keeps the aspect ratio."""
+    if margin < 0:
+        raise ValueError("canvas margin must be non-negative")
+    height, width = shape[:2]
+    return [round(width * margin), round(height * margin)] if margin else []
+
+
 def run_refine_pipeline(manifest_path, output_dir, *, enable_edge_refine=True,
-                        enable_face_clean=True, build_psd=True, max_shift=None) -> PostprocessReport:
+                        enable_face_clean=True, build_psd=True, max_shift=None,
+                        canvas_margin=0.0, rebuild_source=False) -> PostprocessReport:
     layers, reference = load_images(manifest_path)
-    before, heat_before = quality(composite(layers, reference), reference)
-    reports = restore_layers(layers, reference, max_shift=max_shift)
-    edges = refine_edges_with_matte(layers, reference) if enable_edge_refine else {}
-    faces = clean_faces(layers) if enable_face_clean else {}
+    before, heat_before = quality(composite(layers, reference), reference, white_background=rebuild_source)
+    reconstruction = {}
+    edge_quality = {}
+    if rebuild_source:
+        from ..splitters.source_parts import rebuild_parts
+
+        layers, reconstruction = rebuild_parts(layers, reference)
+        edge_quality = reconstruction["edge_defringe"]
+        reports, edges, faces, seams = [], {}, {}, {}
+    else:
+        reports = restore_layers(layers, reference, max_shift=max_shift)
+        edges = refine_edges_with_matte(layers, reference) if enable_edge_refine else {}
+        faces = clean_faces(layers) if enable_face_clean else {}
+        seams = fill_seams(layers, reference)
+        if enable_edge_refine:
+            stats = {}
+            for layer in layers:
+                spec = layer.spec
+                if (spec.visible and not spec.alternative and spec.blend_mode == "normal"
+                        and spec.role not in ("shadow", "highlight")):
+                    layer.rgba, stats[spec.id] = refine_layer_edges_topology_safe(layer.rgba)
+            edge_quality = summarize_edges(stats)
     preview = composite(layers, reference)
-    after, heat_after = quality(preview, reference)
+    after, heat_after = quality(preview, reference, white_background=rebuild_source)
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    margin = margin_pixels(reference.shape[:2], canvas_margin)
     psd = out / "model.psd"
     if build_psd:
-        build_layered_psd(layers, psd, preview)
-    first, last = out / "heatmap_before.png", out / "heatmap_after.png"
+        if reconstruction:
+            # The neutral composite excludes the opening. PSD2Live needs the
+            # interior enabled in the source to animate it with ParamMouthOpenY.
+            for layer in layers:
+                if layer.spec.id.endswith("_mouth_cavity") and not layer.spec.alternative:
+                    layer.spec = layer.spec.model_copy(update={"visible": True})
+        padded = out / "model_reference.png"
+        if any(margin):
+            layers, reference, preview = pad_canvas(layers, reference, preview, margin)
+            # Keep the previous reference intact if PSD export fails.
+            with staging_directory(out) as stage:
+                candidate = stage / padded.name
+                Image.fromarray(reference).save(candidate)
+                build_layered_psd(layers, psd, preview)
+                candidate.replace(padded)
+        else:
+            build_layered_psd(layers, psd, preview)
+            padded.unlink(missing_ok=True)
+        if reconstruction:
+            import hashlib
+            with psd.open("rb") as stream:
+                reconstruction["psd_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+            names = {l.spec.name: l.spec.id for l in layers if l.spec.visible and not l.spec.alternative}
+            reconstruction["parts"] = names
+            reconstruction["regions"] = feature_regions(layers)
+    prefix = "preview_" if not build_psd and psd.exists() else ""
+    first, last = out / f"{prefix}heatmap_before.png", out / f"{prefix}heatmap_after.png"
     Image.fromarray(heat_before).save(first)
     Image.fromarray(heat_after).save(last)
     report = PostprocessReport(
         layers=reports, mae_before=before, mae_after=after,
         heatmap_before_path=str(first), heatmap_after_path=str(last),
-        edge_removed_pixels=edges, face_clean_stats=faces,
+        edge_removed_pixels=edges, face_clean_stats=faces, seam_fill_pixels=seams,
+        canvas_margin_pixels=margin, reconstruction=reconstruction, edge_quality=edge_quality,
         psd_path=str(psd) if build_psd else None,
     )
-    (out / "postprocess_report.json").write_text(
+    # A preview must not detach an existing PSD from its binding manifest.
+    name = "preview_report.json" if not build_psd and psd.exists() else "postprocess_report.json"
+    (out / name).write_text(
         report.model_dump_json(indent=2) + "\n", encoding="utf-8", newline="\n",
     )
     return report
@@ -86,7 +168,7 @@ def run_refine_pipeline(manifest_path, output_dir, *, enable_edge_refine=True,
 def run_split_stage(client, image_path, plan, work_dir, *, backend="nb3", nine_view=False,
                     native_alpha=True, layer_ids=None, force=False, image_model="gemini-nano-banana-3",
                     strict_fail=False, grid_preset="core_face",
-                    seethrough_python=None, seethrough_repo=None):
+                    seethrough_python=None, seethrough_repo=None, seethrough_head_pass: bool = False):
     from ..splitters.base import write_json
     from ..splitters.nb3_splitter import generate_nine_view_sheet, run_nb3_split
     from ..splitters.seethrough_adapter import run_seethrough_split
@@ -94,8 +176,10 @@ def run_split_stage(client, image_path, plan, work_dir, *, backend="nb3", nine_v
     if backend == "seethrough":
         if layer_ids is not None or not native_alpha:
             raise ValueError("--layers and --chroma-fallback require nb3")
-        report = run_seethrough_split(image_path, plan, work_dir, python_exe=seethrough_python,
-                                      repo_dir=seethrough_repo)
+        options = dict(python_exe=seethrough_python, repo_dir=seethrough_repo)
+        if seethrough_head_pass:
+            options["head_pass"] = True
+        report = run_seethrough_split(image_path, plan, work_dir, **options)
     elif backend == "nb3-grid":
         from ..splitters.grid_pack import run_nb3_grid_split
 
@@ -159,7 +243,7 @@ def run_end_to_end_pipeline(image_path, output_dir, *, client=None, planner_clie
                             apose=False, nine_view=False, native_alpha=True,
                             planner_model="gemini-4-neon", image_model="gemini-nano-banana-3",
                             enable_edge_refine=True, enable_face_clean=True,
-                            build_psd=True, max_shift=None, rig=False,
+                            build_psd=True, max_shift=None, canvas_margin=0.0, rebuild_source=False, rig=False,
                             rig_config=None, rig_client=None, qa=False, qa_config=None,
                             qa_client=None) -> PostprocessReport:
     from ..splitters.gemini_client import build_gemini_client_from_env, _close
@@ -186,13 +270,15 @@ def run_end_to_end_pipeline(image_path, output_dir, *, client=None, planner_clie
                                 native_alpha=native_alpha, image_model=image_model, strict_fail=True)
         report = run_refine_pipeline(split.manifest_path, root, enable_edge_refine=enable_edge_refine,
                                      enable_face_clean=enable_face_clean, build_psd=build_psd,
-                                     max_shift=max_shift)
+                                     max_shift=max_shift, canvas_margin=canvas_margin, rebuild_source=rebuild_source)
         if rig:
             from ..rigging.psd2live_mcp import PSD2LiveRigError
 
+            # The padded QA reference matches the padded PSD canvas.
+            qa_reference = root / "model_reference.png" if any(report.canvas_margin_pixels) else image_path
             result = run_rig_stage(report.psd_path, root, config=rig_config, client=rig_client,
                                    qa=qa, qa_config=qa_config, qa_client=planner if qa_client is None else qa_client,
-                                   reference_image_path=image_path, postprocess_report_path=root / "postprocess_report.json",
+                                   reference_image_path=qa_reference, postprocess_report_path=root / "postprocess_report.json",
                                    nine_view_sheet_path=split.nine_view.sheet_path if split.nine_view else None)
             if any(export.errors for export in result.exports):
                 raise PSD2LiveRigError(f"Export errors, see {root / 'rig_report.json'}", result)

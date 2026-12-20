@@ -13,6 +13,47 @@ from PIL import Image, ImageDraw
 from ..schema.qa import PoseMetric, QAConfig, QAReport
 
 
+SOFT_GATE_PREFIXES = ("neutral_mae", "border_clip", "region_drift", "bilateral_asymmetry")
+HARD_GATE_PREFIXES = ("unreadable_png", "blank_opaque_frame", "alpha_ratio", "interior_hole",
+                      "motion_hole_tear", "missing_neutral", "insufficient_motion", "export_error",
+                      "no_renders")
+
+
+def classify_gate(failure_message: str) -> tuple[str, bool]:
+    message = failure_message.lower().strip()
+    words = message.split()
+    if len(words) >= 3 and words[0] == "neutral" and words[2].rstrip(":") == "drift":
+        return "region_drift_" + words[1], True
+    key = "_".join(words).split(":", 1)[0]
+    if key.startswith("region_drift_"):
+        return key, True
+    if key.startswith("insufficient_") and "motion" in key:
+        return "insufficient_motion", False
+    if key.startswith("no_pose_renders"):
+        return "no_renders", False
+    for code in HARD_GATE_PREFIXES + SOFT_GATE_PREFIXES:
+        if key == code or key.startswith(code + "_"):
+            return code, code in SOFT_GATE_PREFIXES
+    return key, False
+
+
+def apply_soft_gate_bypasses(metrics: list[PoseMetric], cfg: QAConfig) -> list[str]:
+    prefixes = tuple(p for p in cfg.bypass_gates if p.strip())
+    if not prefixes or not (cfg.bypass_reason or "").strip():
+        return []
+    for metric in metrics:
+        remaining = []
+        for failure in metric.failures:
+            code, soft = classify_gate(failure)
+            if soft and code.startswith(prefixes):
+                metric.bypassed_gates.append(failure)
+            else:
+                remaining.append(failure)
+        metric.failures = remaining
+        metric.passed = not remaining
+    return list(dict.fromkeys(f for metric in metrics for f in metric.bypassed_gates))
+
+
 def _frames(paths, count, columns):
     if columns < 1:
         raise ValueError("columns must be positive")
@@ -49,7 +90,31 @@ def _neutral_error(frame, reference):
     return float(diff[union].mean()) if union.any() else 0.0
 
 
-def _measure(metric, frame, cfg):
+def _reference_content(reference):
+    """Artwork pixels: alpha when the reference has transparency, else non-white.
+
+    An opaque illustration only ever carries alpha for its canvas (the whole
+    rectangle, or a rectangle inside a transparent motion margin).  Alpha then
+    says nothing about where the artwork is, so the light background painted
+    inside that rectangle is not artwork: fall back to the non-white mask.
+    """
+    pixels = np.asarray(reference.convert("RGBA"))
+    alpha = pixels[..., 3]
+    opaque = alpha > 16
+    light = pixels[..., :3].min(axis=2) < 245
+    if not opaque.any():
+        return np.zeros(alpha.shape, dtype=bool)
+    if opaque.mean() > 0.99:
+        return light
+    rows = np.flatnonzero(opaque.any(axis=1))
+    cols = np.flatnonzero(opaque.any(axis=0))
+    footprint = opaque[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
+    if footprint.mean() > 0.99:  # alpha only bounds the canvas
+        return light & opaque
+    return opaque
+
+
+def _measure(metric, frame, cfg, content=None):
     pixels = np.asarray(frame)
     alpha = pixels[:, :, 3]
     fg = alpha > 16
@@ -68,7 +133,12 @@ def _measure(metric, frame, cfg):
     interior[0] = False
     interior[labels[[0, -1], :]] = False
     interior[labels[:, [0, -1]]] = False
-    holes = int(interior[labels].sum())
+    holes_mask = interior[labels]
+    if content is not None:
+        # Transparent gaps that the reference also leaves empty (between the legs,
+        # inside a hair loop) are legitimate; only missing artwork is a hole.
+        holes_mask &= content
+    holes = int(holes_mask.sum())
     metric.interior_hole_pixels = holes
     metric.interior_hole_ratio = holes / max(1, int(fg.sum()) + holes)
     if metric.interior_hole_ratio > cfg.max_interior_hole_ratio:
@@ -87,6 +157,11 @@ def inspect_pose_renders(render_paths, *, config: QAConfig | None = None,
     names = pose_names or []
     cfg = config or QAConfig()
     neutral = names.index("neutral") if "neutral" in names else 0
+    reference = None
+    if reference_image_path:
+        with Image.open(reference_image_path) as source:
+            reference = source.convert("RGBA")
+    contents = {}
     results = []
     for i, (path, frame, error) in enumerate(_frames(paths, len(names), grid_columns)):
         name = names[i] if i < len(names) else Path(path).stem
@@ -96,15 +171,91 @@ def inspect_pose_renders(render_paths, *, config: QAConfig | None = None,
         if error:
             metric.failures.append(error)
         else:
-            _measure(metric, frame, cfg)
-            if reference_image_path and i == neutral:
-                with Image.open(reference_image_path) as ref:
-                    metric.neutral_mae = _neutral_error(frame, ref.convert("RGBA"))
+            content = None
+            if reference is not None:
+                if frame.size not in contents:
+                    scaled = reference.resize(frame.size, Image.Resampling.LANCZOS)
+                    contents[frame.size] = _reference_content(scaled)
+                content = contents[frame.size]
+            _measure(metric, frame, cfg, content)
+            if reference is not None and i == neutral:
+                metric.neutral_mae = _neutral_error(frame, reference)
                 if metric.neutral_mae > cfg.max_neutral_mae:
                     metric.failures.append("neutral_mae above maximum")
         metric.passed = not metric.failures
         results.append(metric)
+    baseline = next((m for m in results if m.pose_name == "neutral"), None)
+    if baseline is None and results and not names:
+        baseline = results[0]
+    if baseline and baseline.width:
+        for metric in results:
+            if metric is baseline or metric.opaque_frame:
+                continue
+            delta = max(0.0, metric.interior_hole_ratio - baseline.interior_hole_ratio)
+            metric.motion_hole_delta = delta
+            added = metric.interior_hole_pixels - baseline.interior_hole_pixels
+            if (delta > cfg.max_motion_hole_increase_ratio and added >= 16
+                    and "interior_hole_ratio above maximum" not in metric.failures):
+                metric.failures.append(f"motion_hole_tear: +{delta:.4f} vs neutral")
+                metric.passed = False
     return results
+
+
+def build_qa_edge_sheet(neutral_image_path, output_path, *, regions=None, scale=4) -> Path | None:
+    from ..postprocess.edge_cleaner import render_dual_backdrop_tile
+
+    try:
+        if isinstance(neutral_image_path, Image.Image):
+            frame = neutral_image_path.convert("RGBA")
+        else:
+            with Image.open(neutral_image_path) as image:
+                frame = image.convert("RGBA")
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        return None
+    alpha = frame.getchannel("A")
+    bounds = alpha.getbbox()
+    if not bounds or alpha.getextrema()[0] == 255:
+        return None
+    w, h = frame.size
+    side = min(w, h, max(80, min(180, max(w, h)//5)))
+    rgba = np.asarray(frame)
+    boxes = []
+
+    def add(x, y):
+        left = max(0, min(w-side, round(x)-side//2))
+        top = max(0, min(h-side, round(y)-side//2))
+        box = left, top, left+side, top+side
+        if box not in boxes:
+            boxes.append(box)
+
+    # Snap to a real alpha transition, including silhouettes touching the canvas.
+    mask = rgba[..., 3]
+    edge = cv2.morphologyEx(mask, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+    rows = np.flatnonzero(edge.any(axis=1))
+
+    def outline(x, y):
+        if not rows.size:
+            return x, y
+        row = int(rows[np.argmin(abs(rows-y))])
+        xs = np.flatnonzero(edge[row])
+        return int(xs[np.argmin(abs(xs-x))]), row
+
+    face = (regions or {}).get("face")
+    if face and len(face) == 4:
+        x0, y0, x1, y1 = face
+        cheek = y0 + min((y1-y0)/2, side/4)
+        x, y = outline(x0, cheek)
+        if max(abs(x-x0), abs(y-cheek)) <= side//2:
+            add(x, y)
+        else:
+            add(x0, cheek)
+    left, top, right, bottom = bounds
+    add(*outline(right if boxes else left, (top+bottom)//2))
+    tiles = [render_dual_backdrop_tile(rgba, box, scale=scale) for box in boxes]
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(np.vstack(tiles)).save(output)
+    return output
 
 
 def build_qa_contact_sheet(render_paths, output_path, *, pose_metrics=None, columns=3,
@@ -151,7 +302,20 @@ def write_qa_html_report(report: QAReport, output_path, *, reference_image_path=
              'td,th{padding:.5em;text-align:left;border-bottom:1px solid #445}</style>',
              f'<h1>{escape(report.summary)}</h1>',
              f'<p>Postprocess MAE: {escape(str(report.postprocess_mae_after))}</p>']
+    if report.bypassed_gates:
+        parts.append('<section style="border:3px solid orange;padding:1em">'
+                     '<h2>Bypassed soft gates</h2>'
+                     f'<p>Reason: {escape(report.bypass_reason or "")}</p><ul>')
+        parts.extend(f"<li>{escape(f)}</li>" for f in report.bypassed_gates)
+        parts.append("</ul></section>")
+    policy = {True: "allowed", False: "fail QA", None: "unknown"}[report.allow_export_warnings]
+    parts.append(f"<p>Export warnings: {policy}</p>")
+    review = {True: "enabled", False: "disabled", None: "unknown"}[report.use_visual_review]
+    minimum = report.min_visual_score if report.min_visual_score is not None else "unknown"
+    score = report.final_score if report.final_score is not None else "N/A"
+    parts.append(f"<p>Visual review: {review} | Minimum score: {minimum} | Final score: {score}</p>")
     for title, path, optional in (("Pose review", report.contact_sheet_path, False),
+                                  ("Edge &amp; Halo Audit (400%)", report.edge_sheet_path, True),
                                   ("Reference", reference_image_path, True),
                                   ("Heatmap", heatmap_after_path, True)):
         if path:
@@ -169,6 +333,8 @@ def write_qa_html_report(report: QAReport, output_path, *, reference_image_path=
                     source.save(buffer, format="PNG")
                 src = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
             parts.append(f'<h2>{title}</h2><img alt="{title}" src="{escape(src)}">')
+    if any(m.region_change for record in report.rounds for m in record.pose_metrics):
+        parts.append('<h2>Facial detail</h2><img src="qa_detail_sheet.png" alt="Face poses">')
     for record in report.rounds:
         status = "PASS" if record.passed else "FAIL"
         parts.append(f"<h2>Round {escape(str(record.round_index))} / {status}</h2>"
@@ -177,6 +343,12 @@ def write_qa_html_report(report: QAReport, output_path, *, reference_image_path=
             values = [m.pose_name, f"{m.alpha_ratio:.2%}", f"{m.interior_hole_ratio:.2%}",
                       f"{m.border_clip_ratio:.2%}", str(m.neutral_mae), ", ".join(m.failures) or "PASS"]
             parts.append("<tr>" + "".join(f"<td>{escape(v)}</td>" for v in values) + "</tr>")
+        for m in record.pose_metrics:
+            if m.region_mae or m.region_change:
+                values = m.region_mae or m.region_change
+                label = "source MAE" if m.region_mae else "motion vs neutral"
+                text = ", ".join(f"{key} {value:.2f}" for key, value in values.items())
+                parts.append(f"<tr><td>{escape(m.pose_name)}<td colspan=5>{label} / {escape(text)}</tr>")
         details = record.model_dump_json(indent=2, exclude={"pose_metrics"})
         parts.append(f"</table><pre>{escape(details)}</pre>")
     output.write_text("\n".join(parts + ["</html>", ""]), encoding="utf-8", newline="\n")

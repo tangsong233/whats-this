@@ -328,10 +328,14 @@ function options() {
   $('gridBackendPreset').hidden = action !== 'split' || controls.backend.value !== 'nb3-grid';
   if (action === 'split') controls.native_alpha.disabled = controls.backend.value !== 'nb3';
   const values = id => all('#' + id + ' input:checked').map(item => item.value);
+  if ((action === 'run' || action === 'refine') && controls.rebuild_source.checked) {
+    for (const f of [controls.enable_edge_refine, controls.enable_face_clean, controls.max_shift]) f.disabled = true;
+  }
   const data = {};
   for (const field of Array.from($('controls').elements)) {
     if (!field.name || field.closest('[hidden]') || field.disabled) continue;
     if (field.type === 'checkbox') data[field.name] = field.checked;
+    else if (field.name === 'canvas_margin') data[field.name] = field.value ? field.valueAsNumber / 100 : 0;
     else if (field.type === 'number') data[field.name] = field.value ? field.valueAsNumber : null;
     else data[field.name] = field.value;
   }
@@ -849,6 +853,10 @@ function reports() {
     ['contact','qa_contact_sheet.png','质检姿态拼图']
   ]) $(id).replaceChildren(preview(files.get(name)?.url,title));
   $('mae').textContent = post ? 'MAE  '+fixed(post.mae_before)+' → '+fixed(post.mae_after) : '精修结果';
+  if (post?.reconstruction?.output_layers) {
+    $('mae').textContent += ' · 原画重拆 ' + post.reconstruction.input_layers + ' → ' +
+      post.reconstruction.output_layers + ' 层 · 已绑定 ' + (rig?.bound_parts ?? 0) + ' 层';
+  }
   const model = files.get('model.psd');
   $('download').replaceChildren();
   if (model) {
@@ -866,7 +874,19 @@ function reports() {
   table('loss',['目标','损失摘要','警告','错误'],(rig?.exports || []).map(r =>
     [r.target,JSON.stringify(r.loss_summary),r.warnings.join(' / ') || '—',r.errors.join(' / ') || '—']));
   $('verdict').textContent = qa ? (qa.passed ? '通过 · ' : '未通过 · ') + qa.summary : '多姿态质检';
+  if (qa) {
+    const policy = qa.allow_export_warnings == null ? '警告策略未记录' :
+      (qa.allow_export_warnings ? '允许导出警告' : '导出警告即失败');
+    const score = qa.final_score ?? '未评分';
+    const review = qa.use_visual_review === false ? '未启用审片' :
+      '审片 ' + score + ' / 10 · 门槛 ' + (qa.min_visual_score ?? '未记录');
+    $('verdict').textContent += ' · ' + review + ' · ' + policy;
+  }
   $('report').replaceChildren();
+  if (qa?.rounds?.some(r => r.pose_metrics?.some(m => m.region_change?.face != null)) &&
+      files.has('qa_detail_sheet.png')) {
+    $('report').append(link(files.get('qa_detail_sheet.png'), '查看九姿态面部特写 ↗', false));
+  }
   if (files.has('qa_report.html')) $('report').append(link(files.get('qa_report.html'),'打开质检报告 ↗',false));
   const rounds = qa?.rounds || [];
   table('metrics',['轮次','姿态','有效面积比','空洞比','边界裁切比','中性 MAE','判定'],

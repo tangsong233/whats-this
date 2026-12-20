@@ -71,7 +71,7 @@ def test_node_errors(workspace):
                                           preview_path="preview.png", layers=[item])),
                           encoding="utf-8")
         proc = subprocess.run(["node", psd_builder.WRITER, "--spec", source, "--out", out],
-                              capture_output=True, text=True)
+                              capture_output=True, encoding="utf-8")
         assert proc.returncode and message in proc.stderr and not out.exists()
 
 

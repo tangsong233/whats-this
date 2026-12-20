@@ -55,6 +55,8 @@ class RigConfig(Contract):
 
 
 class RigRunReport(Contract):
+    bound_parts: int = 0
+    regions: dict[str, list[int]] = {}
     project_id: str
     initial_state: str
     final_state: str

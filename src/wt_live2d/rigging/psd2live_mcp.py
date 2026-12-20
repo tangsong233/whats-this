@@ -340,14 +340,14 @@ class PSD2LiveMCPClient:
     def get_operation(self, operation_id):
         return self.call("workspace_get_operation", {"id": operation_id})
 
-    def _edit(self, operation, request, state, *, write=True):
+    def _edit(self, operation, request, state, *, with_request_id=True):
         if state is not None:
             request["state"] = state
-        return self.call(operation, request, include_context=True, with_request_id=write)
+        return self.call(operation, request, include_context=True, with_request_id=with_request_id)
 
     def preview_edits(self, edits: list[EditStep], state=None) -> PreviewDiagnostics:
         request = {"edits": [EditStep.model_validate(edit).model_dump() for edit in edits]}
-        data = self._edit("workspace_preview_edits", request, state, write=False).data
+        data = self._edit("workspace_preview_edits", request, state).data
         nested = data.get("diagnostics", {})
         if not isinstance(nested, dict):
             raise PSD2LiveError("workspace_preview_edits: invalid preview diagnostics")
@@ -369,8 +369,9 @@ class PSD2LiveMCPClient:
         return self._edit("workspace_apply_edits", request, state)
 
     def checkpoint(self, label, state=None) -> str:
-        data = self._edit("history_checkpoint", {"label": label}, state).data
-        node = data.get("node_id") or data.get("checkpoint_id") or data.get("id")
+        data = self._edit("history_checkpoint", {"summary": label}, state).data
+        node = (data.get("history_node_id") or data.get("node_id")
+                or data.get("checkpoint_id") or data.get("id"))
         if not node:
             raise PSD2LiveError("history_checkpoint: missing node ID")
         return node

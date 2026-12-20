@@ -44,6 +44,47 @@ def test_alpha_and_reference(workspace):
     assert c.passed and c.neutral_mae == 0
 
 
+def test_reference_gap_is_not_an_interior_hole(workspace):
+    ring = Image.new("RGBA", (64, 96))
+    draw = ImageDraw.Draw(ring)
+    draw.rectangle((12, 16, 51, 95), fill="blue")
+    draw.rectangle((20, 30, 44, 70), fill=(0, 0, 0, 0))
+    path = workspace / "ring.png"
+    ring.save(path)
+    plain, = inspect_pose_renders([path], pose_names=["neutral"])
+    assert plain.interior_hole_pixels == 25 * 41 and not plain.passed
+    metric, = inspect_pose_renders([path], pose_names=["neutral"], reference_image_path=path)
+    assert metric.interior_hole_pixels == 0 and metric.passed
+    filled = Image.new("RGBA", (64, 96))
+    ImageDraw.Draw(filled).rectangle((12, 16, 51, 95), fill="blue")
+    reference = workspace / "filled.png"
+    filled.save(reference)
+    holed, = inspect_pose_renders([path], pose_names=["neutral"], reference_image_path=reference)
+    assert holed.interior_hole_pixels == 25 * 41
+    assert "interior_hole_ratio above maximum" in holed.failures
+
+
+def test_reference_margin_keeps_painted_background_out_of_content(workspace):
+    # An opaque illustration with a transparent motion margin: the alpha is
+    # just the canvas rectangle, so the light background painted inside it is
+    # still a legitimate gap, not artwork.
+    reference = Image.new("RGBA", (64, 96))
+    draw = ImageDraw.Draw(reference)
+    draw.rectangle((4, 4, 59, 91), fill="white")
+    draw.rectangle((12, 16, 51, 79), fill="blue")
+    draw.rectangle((20, 30, 44, 70), fill="white")
+    ref_path = workspace / "margin_reference.png"
+    reference.save(ref_path)
+    frame = Image.new("RGBA", (64, 96))
+    draw = ImageDraw.Draw(frame)
+    draw.rectangle((12, 16, 51, 79), fill="blue")
+    draw.rectangle((20, 30, 44, 70), fill=(0, 0, 0, 0))
+    path = workspace / "cutout.png"
+    frame.save(path)
+    metric, = inspect_pose_renders([path], pose_names=["neutral"], reference_image_path=ref_path)
+    assert metric.interior_hole_pixels == 0 and metric.passed
+
+
 def test_unnamed_first_pose(workspace):
     smile = pose(workspace, "smile")
     metric, = inspect_pose_renders([smile], reference_image_path=smile)
@@ -67,6 +108,11 @@ def test_postprocess_heatmap(workspace, deleted, absolute):
     assert QAReport.model_validate_json((out / "qa_report.json").read_bytes()) == report
     html = (out / "qa_report.html").read_text(encoding="utf-8")
     assert "Postprocess MAE: 1.25" in html
+    assert "Visual review: disabled" in html and "Final score: N/A" in html
+    legacy = report.model_dump(exclude={"use_visual_review", "min_visual_score", "allow_export_warnings"})
+    old = QAReport.model_validate(legacy)
+    assert old.use_visual_review is None and old.min_visual_score is None
+    assert old.allow_export_warnings is None
     assert ('alt="Heatmap" src="data:image/png;base64,' in html) == (not deleted)
     assert ('alt="Heatmap"' in html) == (not deleted)
 
@@ -109,7 +155,9 @@ def test_grid_and_export(workspace):
         assert [m.pose_name for m in metrics if not m.passed] == ["f"]
         grid.paste(frame, (128, 96))
         grid.save(path)
-    export = ExportTargetReport(target="psd", output_path="out", warnings=["loss"])
+    artifact = workspace / "out.psd"
+    artifact.write_bytes(b"8BPS")
+    export = ExportTargetReport(target="psd", output_path=str(artifact), warnings=["loss"])
     rig = RigRunReport(project_id="p1", initial_state="s", final_state="t", psd_path="in",
                        exports=[export], render_paths=[str(path)])
     rig_path = workspace / "rig.json"
@@ -176,6 +224,7 @@ def test_visual_threshold(workspace):
     assert run_qa_loop(workspace, **options).passed
     model, prompt, images = reviewer.requests[0]
     assert model == "gemini-4-neon" and "alpha_ratio" in prompt and "export_warnings" in prompt
+    assert "7-8.9" in prompt and "repair round" in prompt
     assert len(images) == 3 and all(data.startswith(b"\x89PNG") for data in images)
 
 
@@ -237,7 +286,7 @@ def test_bounds_and_no_op(workspace, service):
         report = run_qa_loop(workspace, render_paths=[bad]*9, mcp_client=client, repair_planner=plan)
     assert report.rounds_executed == 3 and not report.passed
     assert operations(service).count("workspace_apply_edits") == 2
-    assert [r["label"] for op, r in service.calls if op == "history_checkpoint"] == [
+    assert [r["summary"] for op, r in service.calls if op == "history_checkpoint"] == [
         "pre-qa-repair-1", "pre-qa-repair-2"]
     assert "history_checkout" not in operations(service)
 
@@ -274,6 +323,11 @@ def test_regression(workspace, service, visual):
     assert report.rounds[-1].rolled_back and "Regression" in report.rounds[-1].rollback_reason
     assert operations(service)[-1] == "history_checkout"
     assert report.final_score == (7 if visual else None)
+    saved = QAReport.model_validate_json((workspace / "qa_report.json").read_bytes())
+    assert saved.use_visual_review is visual and saved.min_visual_score == 7.5
+    if visual:
+        assert "Visual review: enabled | Minimum score: 7.5 | Final score: 7.0" in (
+            workspace / "qa_report.html").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("command", ["qa", "rig"])
@@ -371,7 +425,7 @@ def test_accepted_then_failed(workspace, service, monkeypatch, failure):
     def distinct_checkpoints(op, req):
         data = execute(op, req)
         if op == "history_checkpoint":
-            data["node_id"] = req["label"]
+            data["history_node_id"] = req["summary"]
         return data
 
     def repair(record):

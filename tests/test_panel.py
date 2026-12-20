@@ -14,6 +14,7 @@ from uuid import uuid4
 import httpx
 from PIL import Image
 from psd_tools import PSDImage
+from pydantic import ValidationError
 import pytest
 
 from test_grid_and_hybrid import sprite
@@ -22,7 +23,9 @@ from test_qa import Reviewer, pose
 from test_split_pipeline import OfflineClient
 from wt_live2d.cli import main
 from wt_live2d.panel import launcher
-from wt_live2d.panel.jobs import PanelState, PanelRuntimeConfig, SessionClient, PSD2LiveError
+from wt_live2d.panel.jobs import (
+    Options, PanelRuntimeConfig, PanelState, PSD2LiveError, SessionClient, qa_config,
+)
 from wt_live2d.panel.server import create_panel_server
 from wt_live2d.rigging import psd2live_mcp
 
@@ -294,7 +297,8 @@ def test_studio_shell(panel):
     html = panel.get("/").text
     for name in ("gemini_vertexai", "planner_backend", "planner_base_url", "planner_api_key",
                  "image_backend", "image_base_url", "image_api_key", "image_model",
-                 "image_cooldown_seconds", "clear_image_key", "clear_planner_key", "planner_model", "seethrough_python", "seethrough_repo", "grid_preset"):
+                 "image_cooldown_seconds", "clear_image_key", "clear_planner_key", "planner_model", "seethrough_python", "seethrough_repo", "grid_preset",
+                 "min_visual_score", "canvas_margin", "fail_on_export_warnings"):
         assert f'name="{name}"' in html
     assert fields_by_id["imageKey"]["type"] == "password"
     assert fields_by_id["imageKey"]["name"] == "image_api_key"
@@ -402,6 +406,12 @@ def test_full_http_pipeline(workspace, service):
         run(api, "qa")
         qa = snapshot()["qa_report"]
         assert qa["passed"] and len(qa["rounds"][0]["pose_metrics"]) == 9
+        assert qa["allow_export_warnings"] is True
+        run(api, "qa", fail_on_export_warnings=True, expected="failed")
+        strict = snapshot()["qa_report"]
+        assert strict["allow_export_warnings"] is False and not strict["passed"]
+        assert strict["rounds"][0]["export_warnings"] and not strict["rounds"][0]["export_errors"]
+        assert "Export warnings: fail QA" in (root / "qa_report.html").read_text(encoding="utf-8")
         for name in ("qa_contact_sheet.png", "qa_report.html"):
             assert api.get(PROJECT + "/files/" + name).status_code == 200
         html = api.get(PROJECT + "/files/qa_report.html").text
@@ -491,6 +501,9 @@ def test_4k_download(panel, workspace):
         assert original.size == (4096, 256)
     result = panel.get(PROJECT + "/files/model.psd?download=1").raise_for_status()
     assert PSDImage.open(BytesIO(result.content)).size == (4096, 256)
+    run(panel, "refine", max_shift=0, canvas_margin=0.05)
+    padded = panel.get(PROJECT + "/files/model.psd?download=1").raise_for_status()
+    assert PSDImage.open(BytesIO(padded.content)).size == (4506, 282)
 
 
 def test_dynamic_planning(workspace):
@@ -585,7 +598,7 @@ def test_planner_config_and_probe(workspace):
 
 def test_compat_planning_review_and_run(workspace, service, monkeypatch):
     images = OfflineClient()
-    reviewer = Reviewer(9, 9, 9)
+    reviewer = Reviewer(9, 9, 9, 9)
     closed = []
     plans = []
 
@@ -624,10 +637,41 @@ def test_compat_planning_review_and_run(workspace, service, monkeypatch):
         run(api, "rig", qa=True, use_visual_review=True)
         run(api, "qa", use_visual_review=True)
         assert len(reviewer.requests) == 2 and closed == ["planner"] * 3 and not images.calls
+        rejected = run(api, "qa", expected="failed", use_visual_review=True, min_visual_score=9.5)
+        assert "QA FAIL" in rejected["error"] and len(reviewer.requests) == 3
+        saved = api.get(PROJECT + "/state").json()["qa_report"]
+        assert saved["use_visual_review"] and saved["min_visual_score"] == 9.5
+        assert closed == ["planner"] * 4
         api.post("/api/config", json=dict(gemini_api_key=key, gemini_vertexai=True)).raise_for_status()
         run(api, "run", mode="dynamic", rig=True, qa=True, use_visual_review=True)
-        assert len(plans) == 2 and len(images.calls) == 2 and len(reviewer.requests) == 3
-        assert closed.count("google") == 1 and closed.count("planner") == 5
+        assert len(plans) == 2 and len(images.calls) == 2 and len(reviewer.requests) == 4
+        assert closed.count("google") == 1 and closed.count("planner") == 6
+
+
+def test_panel_reference_selection(scene, workspace):
+    from wt_live2d.orchestrator.pipeline import run_refine_pipeline
+    from wt_live2d.panel.jobs import qa_reference
+
+    source = workspace / "source.png"
+    source.write_bytes((workspace / "ref.png").read_bytes())
+    model = workspace / "model.psd"
+    ref = workspace / "model_reference.png"
+    run_refine_pipeline(scene, workspace, canvas_margin=0.05)
+    assert qa_reference(workspace, model) == ref
+    assert qa_reference(workspace, workspace / "input.psd") == source
+    stale = ref.read_bytes()
+    run_refine_pipeline(scene, workspace)
+    ref.write_bytes(stale)
+    assert qa_reference(workspace, model) == source
+
+
+def test_panel_qa_min_visual_score_option():
+    assert qa_config(Options(), "auto/x").min_visual_score == 7.5
+    assert qa_config(Options(use_visual_review=True, min_visual_score=7.0), "auto/x").min_visual_score == 7.0
+    with pytest.raises(ValidationError):
+        Options(min_visual_score=10.5)
+    with pytest.raises(ValidationError):
+        Options(min_visual_score=-0.5)
 
 
 def test_flow_upload_and_refine(panel, workspace):

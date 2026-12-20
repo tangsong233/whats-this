@@ -4,14 +4,20 @@ from decimal import Decimal
 import json
 from pathlib import Path
 
+from ..rigging.export_checks import artifact_errors
 from ..rigging.auto_rigger import (
+    parse_export_loss_report,
     DEFAULT_QA_POSES, export_target_artifact, render_qa_poses, save_project,
 )
 from ..rigging.psd2live_mcp import PSD2LiveError
 from ..schema.qa import QAConfig, QAReport, QARoundRecord
 from ..schema.rig import EditStep, ExportTargetReport, RigRunReport
 from ..splitters.gemini_client import GoogleGenAIAdapter
-from .metrics import build_qa_contact_sheet, inspect_pose_renders, write_qa_html_report
+from .detail import bilateral_ratio, inspect_details
+from .metrics import (
+    _frames, apply_soft_gate_bypasses, build_qa_contact_sheet, build_qa_edge_sheet,
+    inspect_pose_renders, write_qa_html_report,
+)
 from .visual_reviewer import review_renders_with_gemini
 
 
@@ -80,6 +86,30 @@ def _publish(client, root, save_path, targets, exports, record, cfg):
     _verdict(record, exports, cfg, errors)
 
 
+def _edge_audit(record, root, rig_report, reference_path):
+    metrics = record.pose_metrics
+    if not metrics:
+        return None
+    index = next((i for i, m in enumerate(metrics) if m.pose_name == "neutral"), 0)
+    metric = metrics[index]
+    if not metric.width:
+        return None
+    image = metric.image_path
+    if len(record.render_paths) == 1 and len(metrics) > 1:
+        frames = _frames(record.render_paths, len(metrics), 3)
+        image = next(frame for i, (_, frame, _) in enumerate(frames) if i == index)
+        if image is None:
+            return None
+    regions = rig_report.regions if rig_report else {}
+    if regions.get("face") and reference_path:
+        from PIL import Image
+
+        with Image.open(reference_path) as ref:
+            scale = metric.width / ref.width, metric.height / ref.height
+        regions = {"face": [round(v * scale[i % 2]) for i, v in enumerate(regions["face"])]}
+    return build_qa_edge_sheet(image, root / "qa_edge_sheet.png", regions=regions)
+
+
 def run_qa_loop(out_dir, *, config: QAConfig | None = None, render_paths=None,
                 rig_report: RigRunReport | None = None, rig_report_path=None,
                 postprocess_report_path=None, reference_image_path=None, nine_view_sheet_path=None,
@@ -98,6 +128,17 @@ def run_qa_loop(out_dir, *, config: QAConfig | None = None, render_paths=None,
     if names is None and (len(paths) == len(defaults) or (rig_report and len(paths) == 1)):
         names = defaults
     exports = rig_report.exports if rig_report else []
+    # Recheck saved packages without changing the historical rig report.
+    if exports:
+        exports = [item.model_copy(deep=True) for item in exports]
+        for item in exports:
+            if item.errors:
+                continue
+            item.errors.extend(artifact_errors(item))
+            if item.report_json_path and not item.errors:
+                warnings, errors, _ = parse_export_loss_report(Path(item.report_json_path))
+                item.warnings = list(dict.fromkeys(item.warnings + warnings))
+                item.errors.extend(errors)
     post = json.loads(Path(postprocess_report_path).read_bytes()) if postprocess_report_path else {}
     heatmap = post.get("heatmap_after_path")
     if heatmap:
@@ -113,8 +154,19 @@ def run_qa_loop(out_dir, *, config: QAConfig | None = None, render_paths=None,
         try:
             metrics = inspect_pose_renders(paths, config=cfg, pose_names=names,
                                            reference_image_path=reference_image_path)
+            if rig_report and rig_report.regions:
+                inspect_details(metrics, rig_report.regions, reference_image_path,
+                                root / "qa_detail_sheet.png",
+                                max_bilateral_asymmetry_ratio=cfg.max_bilateral_asymmetry_ratio)
+            bypassed = apply_soft_gate_bypasses(metrics, cfg)
+            diagnostics = {
+                "max_motion_hole_delta": max((m.motion_hole_delta for m in metrics), default=0.0),
+                "bilateral_asymmetry_ratio": bilateral_ratio(metrics),
+            }
             current = QARoundRecord(round_index=index, render_paths=paths, pose_metrics=metrics,
                                     hard_metrics_passed=False, passed=False,
+                                    bypassed_gates=bypassed, diagnostics=diagnostics,
+                                    bypass_reason=cfg.bypass_reason if bypassed else None,
                                     checkpoint_id=checkpoint, applied_edits=edits)
             # Repaired poses precede re-export. _publish checks the actual artifacts.
             round_exports = [] if index > 1 and reexport_targets else exports
@@ -175,17 +227,27 @@ def run_qa_loop(out_dir, *, config: QAConfig | None = None, render_paths=None,
     final = last if uncertain else active
     if final is not last:
         build_qa_contact_sheet(final.render_paths, sheet, pose_metrics=final.pose_metrics)
+        if rig_report and rig_report.regions:
+            inspect_details([m.model_copy(deep=True) for m in final.pose_metrics], rig_report.regions,
+                            reference_image_path, root / "qa_detail_sheet.png",
+                            max_bilateral_asymmetry_ratio=cfg.max_bilateral_asymmetry_ratio)
     if final.round_index > 1 and not uncertain:
         if save_project_path or reexport_targets:
             _publish(mcp_client, root, save_project_path, reexport_targets, exports, final, cfg)
         if rig_report:
+            rig_report.exports = exports
             rig_report.render_paths = final.render_paths
             rig_report.final_state = mcp_client.state
     passed = final.passed and not uncertain
     summary = f"QA {'PASS' if passed else 'FAIL'} after {len(records)} round(s)"
     if last.rollback_reason:
         summary += " | " + last.rollback_reason
+    edge = _edge_audit(final, root, rig_report, reference_image_path)
     report = QAReport(passed=passed, rounds_executed=len(records), max_repair_rounds=cfg.max_repair_rounds,
+                      edge_sheet_path=str(edge) if edge else None,
+                      bypassed_gates=final.bypassed_gates, bypass_reason=final.bypass_reason,
+                      allow_export_warnings=cfg.allow_export_warnings,
+                      use_visual_review=cfg.use_visual_review, min_visual_score=cfg.min_visual_score,
                       final_score=final.visual_review.score if final.visual_review else None,
                       rounds=records, contact_sheet_path=str(sheet), html_report_path=str(root / "qa_report.html"),
                       postprocess_mae_after=post.get("mae_after"), summary=summary)

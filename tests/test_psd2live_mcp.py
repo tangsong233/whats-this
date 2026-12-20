@@ -129,6 +129,7 @@ class Service:
     generated = False
     reject_checkout = False
     rename_export = False
+    pose_sheet = False
 
     def __init__(self):
         self.token = uuid4().hex
@@ -140,21 +141,45 @@ class Service:
         buf = BytesIO()
         Image.new("RGBA", (64, 96), "blue").save(buf, format="PNG")
         self.png = buf.getvalue()
+        self.tile_colors = [(40 + 20 * i, 255 - 20 * i, 60 + 10 * i, 255) for i in range(9)]
+        sheet = Image.new("RGBA", (192, 312), (32, 35, 42, 255))
+        for index, color in enumerate(self.tile_colors):
+            sheet.paste(Image.new("RGBA", (64, 96), color),
+                        ((index % 3) * 64, (index // 3) * 104 + 8))
+        buf = BytesIO()
+        sheet.save(buf, format="PNG")
+        self.sheet_png = buf.getvalue()
 
     def client(self, **kwargs):
         return PSD2LiveMCPClient(self.url, self.token, **kwargs)
 
     def execute(self, op, req):
         self.calls.append((op, req))
+
+        def stale():
+            return {"error": {"code": "state_conflict", "message": "stale",
+                              "expected_state": req.get("state"), "actual_state": self.state}}
+
         if op == self.failure or (op == "history_checkout" and self.reject_checkout):
             return {"error": {"code": "blocked", "message": f"failed {op}"}}
         if op == "workspace_inspect":
-            return {"project_id": "p1", "state": self.state, "generated": self.generated,
-                    "canvas": {"width": 64, "height": 96},
-                    "quality": {"overrides": [], "skeleton": []}}
+            if req.get("scope") == "generation":
+                return {"scope": "generation", "project_id": "p1", "state": self.state,
+                        "generated": self.generated, "pending_layers": []}
+            return {"scope": "project", "project_id": "p1", "state": self.state,
+                    "canvas": [64, 96], "quality": {"overrides": [], "skeleton": []}}
         if op == "workspace_overview":
-            return {"project_id": "p1", "state": self.state, "quality": {"score": 93}}
+            return {"project_id": "p1", "state": self.state, "quality": {"score": 93},
+                    "layers": {"total": 3, "items": [
+                        {"id": "layer_a", "name": "a"}, {"id": "layer_b", "name": "b"},
+                        {"id": "wtref_0_0", "name": "nine_view_sheet"},
+                    ]}}
         if op == "workspace_preview_edits":
+            if req.get("project_id") != "p1" or req.get("state") != self.state:
+                return stale()
+            rid = req.get("request_id")
+            if not rid or UUID(rid).version != 4:
+                return {"error": {"code": "bad_id", "message": "invalid request_id"}}
             if self.preview_response is not None:
                 return self.preview_response
             return {"dry_run": True, "would_change": True, "would_commit": not self.violations,
@@ -171,21 +196,32 @@ class Service:
             return {"id": "job-42", "terminal": True, "status": self.status,
                     "result": {"state": "async-state", "count": 4}}
         if op == "view_render_poses":
+            if "state" in req or "project_id" in req or "request_id" in req:
+                return {"error": {"code": "invalid_request", "message": "unknown field in view request"}}
             viewport = {"mode": "canvas_rect", "left": 0, "top": 0, "width": 64, "height": 96}
             poses = req.get("poses")
-            if ("canvas_rect" in req or req.get("viewport") != viewport
+            if (req.get("viewport") != viewport
                     or not isinstance(poses, list) or not poses
                     or not all(isinstance(p, dict) and all(isinstance(v, (int, float)) for v in p.values())
                                for p in poses)):
                 return {"error": {"code": "invalid_request", "message": "invalid viewport or poses"}}
+            if self.pose_sheet:
+                tiles = [{"id": f"pose_{i + 1}", "viewId": f"view_{i + 1}",
+                          "imageRect": [(i % 3) * 64, (i // 3) * 104 + 8, 64, 96],
+                          "parameters": pose} for i, pose in enumerate(poses)]
+                return {"physicsSimulated": True, "comparison": "poses", "width": 192,
+                        "height": ((len(poses) + 2) // 3) * 104, "canvasRect": [0, 0, 64, 96],
+                        "commonParameters": {}, "revisionId": "rev-1", "tiles": tiles}
             return {}
         if op in ("workspace_list_operations", "workspace_get_operation"):
             return {}
-        if op != "project_import_psd" and (
-            req.get("project_id") != "p1" or req.get("state") != self.state
-        ):
-            return {"error": {"code": "state_conflict", "message": "stale",
-                              "expected_state": req.get("state"), "actual_state": self.state}}
+        if op == "project_import_psd":
+            if not req.get("state") or "project_id" not in req:
+                return {"error": {"code": "invalid_request", "message": "arguments.request: missing state"}}
+            if req["state"] != self.state or req["project_id"] not in (None, "p1"):
+                return stale()
+        elif req.get("project_id") != "p1" or req.get("state") != self.state:
+            return stale()
         rid = req.get("request_id")
         if not rid or rid in self.ids or UUID(rid).version != 4:
             return {"error": {"code": "bad_id", "message": "invalid request_id"}}
@@ -193,20 +229,48 @@ class Service:
         self.state = uuid4().hex
         data = {"project_id": "p1", "state": self.state}
         if op == "history_checkpoint":
-            data["node_id"] = "node-7"
+            if not req.get("summary"):
+                return {"error": {"code": "invalid_request", "message": "arguments.request: missing summary"}}
+            data["history_node_id"] = "node-7"
         elif op == "material_import":
-            data["material_id"] = "sheet"
+            if not isinstance(req.get("paths"), list) or not req["paths"]:
+                return {"error": {"code": "invalid_request", "message": "arguments.request: missing paths"}}
+            data["changed"] = ["material:sheet"]
+        elif op == "reference_place_grid":
+            if not req.get("x_parameter") or not req.get("x_values") or not req.get("y_values"):
+                return {"error": {"code": "invalid_request", "message": "arguments.request: missing x_parameter"}}
+            data["changed"] = ["layer:refgrid_0_0"]
         elif op == "project_save_as":
             Path(req["path"]).write_text("mock project", encoding="utf-8")
         elif op == "project_export_target":
-            path = Path(req["path"])
-            if self.rename_export:
-                path = path.with_stem("renamed")
-            path.write_bytes(req["target"].encode())
-            path.with_suffix(path.suffix + ".report.json").write_text(json.dumps({
-                "warnings": [{"message": "simplified"}], "errors": [],
-                "loss_summary": {"target": req["target"], "removed": 2},
+            if not req.get("output_directory"):
+                return {"error": {"code": "invalid_request", "message": "arguments.request: missing output_directory"}}
+            directory = Path(req["output_directory"])
+            directory.mkdir(parents=True, exist_ok=True)
+            stem = "renamed" if self.rename_export else "model"
+            output = directory / f"{stem}.{req['target']}"
+            target = req["target"]
+            files = [output.name]
+            if target in ("moc3", "cmo3"):
+                output.write_bytes((b"MOC3" if target == "moc3" else b"CAFF") + bytes(60))
+            else:
+                output.write_bytes(target.encode())
+            if target == "moc3":
+                entry = directory / f"{stem}.model3.json"
+                Image.new("RGBA", (4, 4), "red").save(directory / "texture.png")
+                entry.write_text(json.dumps({"Version": 3, "FileReferences": {
+                    "Moc": output.name, "Textures": ["texture.png"],
+                }}), encoding="utf-8")
+                files.extend([entry.name, "texture.png"])
+            losses = [
+                {"object": "mesh:1", "feature": "parameter_grid", "handling": "approximated", "note": "too many axes"},
+                {"object": "mesh:2", "feature": "structure", "handling": "dropped", "note": "not representable"},
+            ]
+            (directory / f"{output.name}.report.json").write_text(json.dumps({
+                "target": req["target"], "compiler": "3.13.2", "files": files, "losses": losses,
             }), encoding="utf-8")
+            data.update(target=req["target"], compiler="3.13.2", directory=str(directory),
+                        files=files, losses=losses)
         return data
 
 
@@ -260,9 +324,13 @@ class Handler(BaseHTTPRequestHandler):
             result = {"content": []}
             if op in ("view_render_poses", "workspace_inspect"):
                 if op == "view_render_poses" and payload["ok"]:
-                    result["content"].extend({"type": "image", "mimeType": "image/png",
-                                              "data": base64.b64encode(svc.png).decode()}
-                                             for _ in args["request"]["poses"])
+                    if "tiles" in payload.get("data", {}):
+                        result["content"].append({"type": "image", "mimeType": "image/png",
+                                                  "data": base64.b64encode(svc.sheet_png).decode()})
+                    else:
+                        result["content"].extend({"type": "image", "mimeType": "image/png",
+                                                  "data": base64.b64encode(svc.png).decode()}
+                                                 for _ in args["request"]["poses"])
                 result["content"].append({"type": "text", "text": json.dumps(payload)})
             else:
                 result["structuredContent"] = payload
@@ -304,7 +372,8 @@ def test_routing_and_session(service, mode):
         assert client.initialize() == mode
         client.inspect()
         assert client.project_id == "p1" and client.state == "opaque:0"
-        client.call("project_import_psd", {"path": "demo.psd"}, with_request_id=True, wait_ms=7)
+        client.call("project_import_psd", {"path": "demo.psd", "state": "opaque:0", "project_id": "p1"},
+                    with_request_id=True, wait_ms=7)
         client.call("rig_generate", include_context=True, with_request_id=True, wait_ms=9)
         client.list_operations(domain="rig", query="generate")
         client.get_operation("rig_generate")
@@ -329,7 +398,8 @@ def test_direct_edit_wait_ms(service, mode):
     edits = [{"operation": "rig_deform", "request": {"x": 2}}]
     with service.client() as client:
         client.inspect()
-        client.call("workspace_preview_edits", {"edits": edits}, include_context=True, wait_ms=0)
+        client.call("workspace_preview_edits", {"edits": edits}, include_context=True,
+                    with_request_id=True, wait_ms=0)
         client.call("workspace_apply_edits", {"edits": edits, "summary": "batch"},
                     include_context=True, with_request_id=True, wait_ms=17)
     preview, apply = service.routes[-2:]

@@ -267,6 +267,51 @@ def test_real_export_and_full_resume(portrait, workspace):
     assert len(resumed.skipped_cached_layers) == 59 and not other.calls
 
 
+def test_refine_canvas_margin_gives_motion_headroom(scene, workspace):
+    reference = np.asarray(Image.open(workspace / "ref.png").convert("RGBA"))
+    report = run_refine_pipeline(scene, workspace, canvas_margin=0.05)
+    pad_x, pad_y = round(112 * 0.05), round(96 * 0.05)
+    assert report.canvas_margin_pixels == [pad_x, pad_y]
+    psd = PSDImage.open(workspace / "model.psd")
+    assert psd.size == (112 + 2 * pad_x, 96 + 2 * pad_y)
+    padded = np.asarray(Image.open(workspace / "model_reference.png").convert("RGBA"))
+    assert padded.shape == (96 + 2 * pad_y, 112 + 2 * pad_x, 4)
+    assert np.array_equal(padded[pad_y:pad_y + 96, pad_x:pad_x + 112], reference)
+    assert not padded[:pad_y, :, 3].any() and not padded[:, :pad_x, 3].any()
+    layers = [s for s in psd.descendants() if not s.is_group()]
+    assert all(s.bbox and s.bbox[0] >= 0 for s in layers)
+
+
+def test_refine_without_margin_keeps_canvas(scene, workspace):
+    report = run_refine_pipeline(scene, workspace)
+    assert report.canvas_margin_pixels == []
+    assert PSDImage.open(workspace / "model.psd").size == (112, 96)
+    assert not (workspace / "model_reference.png").exists()
+
+
+def test_reference_tracks_last_successful_psd(scene, workspace, monkeypatch):
+    from wt_live2d.orchestrator import pipeline
+
+    run_refine_pipeline(scene, workspace, canvas_margin=0.05)
+    ref = workspace / "model_reference.png"
+    previous = ref.read_bytes()
+    run_refine_pipeline(scene, workspace, build_psd=False)
+    assert ref.read_bytes() == previous
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "build_layered_psd", Mock(side_effect=RuntimeError("export failed")))
+        with pytest.raises(RuntimeError, match="export failed"):
+            run_refine_pipeline(scene, workspace, canvas_margin=0.1)
+    assert ref.read_bytes() == previous
+    run_refine_pipeline(scene, workspace)
+    assert PSDImage.open(workspace / "model.psd").size == (112, 96)
+    assert not ref.exists()
+
+
+def test_negative_canvas_margin_rejected(scene, workspace):
+    with pytest.raises(ValueError, match="canvas margin"):
+        run_refine_pipeline(scene, workspace, canvas_margin=-0.1)
+
+
 def test_external_bridge_and_hybrid(scene, workspace, monkeypatch):
     source = workspace / "ref.png"
     plan = nb.build_preset_plan(source)

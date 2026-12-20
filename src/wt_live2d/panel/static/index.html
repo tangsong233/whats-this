@@ -64,9 +64,11 @@
         </fieldset>
         <fieldset data-for="run refine">
           <legend>精修</legend>
+          <label><input name="rebuild_source" type="checkbox">原画重拆与分部绑定（完整预设 · 正面闭嘴 · 浅底或透明）</label>
           <label><input name="enable_edge_refine" type="checkbox" checked>去白边</label>
           <label><input name="enable_face_clean" type="checkbox" checked>脸部清理</label>
           <label><input name="build_psd" type="checkbox" checked>写出分层 PSD</label>
+          <label>画布每侧留白（%）<input type="number" name="canvas_margin" min="0" max="25" step="0.1" value="0" placeholder="0"></label>
           <label>最大位移（px）<input type="number" name="max_shift" min="0" placeholder="自动"></label>
         </fieldset>
         <fieldset data-for="run rig">
@@ -85,7 +87,9 @@
         </fieldset>
         <fieldset data-for="run rig qa" id="review">
           <legend>质检</legend>
+          <label><input name="fail_on_export_warnings" type="checkbox">导出警告即失败</label>
           <label><input name="use_visual_review" type="checkbox">AI 视觉审片</label>
+          <label>审片最低分（0–10）<input type="number" name="min_visual_score" min="0" max="10" step="0.1" placeholder="7.5"></label>
           <label data-for="qa"><input name="live_repair" type="checkbox">连接 MCP 在线修复</label>
         </fieldset>
       </div>

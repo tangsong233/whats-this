@@ -107,8 +107,10 @@ class Options(Contract):
     force: bool = False
     enable_edge_refine: bool = True
     enable_face_clean: bool = True
+    rebuild_source: bool = False
     build_psd: bool = True
     max_shift: int | None = Field(default=None, ge=0)
+    canvas_margin: float = Field(default=0.0, ge=0, le=0.25)
     rig: bool = False
     modifiers: str = "recommended"
     simulation_presets: list[str] = []
@@ -118,8 +120,30 @@ class Options(Contract):
     save_project: bool = True
     qa: bool = False
     use_visual_review: bool = False
+    min_visual_score: float | None = Field(default=None, ge=0, le=10)
+    fail_on_export_warnings: bool = False
     live_repair: bool = False
     psd_source: Literal["auto", "input", "model"] = "auto"
+
+
+def qa_reference(root, psd):
+    """Only a generated PSD with matching dimensions owns the padded reference."""
+    source = root / "source.png"
+    padded = root / "model_reference.png"
+    if psd == root / "model.psd" and psd.is_file() and padded.is_file():
+        with Image.open(psd) as model, Image.open(padded) as reference:
+            if model.size == reference.size:
+                return padded
+    return source if source.is_file() else None
+
+
+def qa_config(opt, reviewer_model):
+    """Panel options -> QAConfig; the visual score floor falls back to the schema default."""
+    kwargs = dict(use_visual_review=opt.use_visual_review, reviewer_model=reviewer_model,
+                  allow_export_warnings=not opt.fail_on_export_warnings)
+    if opt.min_visual_score is not None:
+        kwargs["min_visual_score"] = opt.min_visual_score
+    return QAConfig(**kwargs)
 
 
 class JobRecord(Contract):
@@ -747,7 +771,8 @@ class PanelState:
             return dict(generated=len(split.generated_layers), cached=len(split.skipped_cached_layers))
 
         refine = dict(enable_edge_refine=opt.enable_edge_refine, enable_face_clean=opt.enable_face_clean,
-                      build_psd=opt.build_psd, max_shift=opt.max_shift)
+                      build_psd=opt.build_psd, max_shift=opt.max_shift,
+                      canvas_margin=opt.canvas_margin, rebuild_source=opt.rebuild_source)
         if action == "refine":
             spec = pipeline.read_manifest(manifest)
             for path in [spec.reference_image, *(layer.image_path for layer in spec.layers)]:
@@ -761,12 +786,15 @@ class PanelState:
         mcp = None
         if needs_rig or (action == "qa" and opt.live_repair):
             mcp = SessionClient(self._mcp(cfg, stack, 30), cfg, activity)
-        qa_cfg = QAConfig(use_visual_review=opt.use_visual_review, reviewer_model=effective_planner_model)
-        refs = dict(reference_image_path=optional("source.png"),
-                    postprocess_report_path=optional("postprocess_report.json"),
+        qa_cfg = qa_config(opt, effective_planner_model)
+        refs = dict(postprocess_report_path=optional("postprocess_report.json"),
                     nine_view_sheet_path=optional("nine_view/nine_view_sheet.png"))
         if action == "qa":
-            report = pipeline.run_qa_stage(root, config=qa_cfg, rig_report_path=optional("rig_report.json"),
+            rig_path = optional("rig_report.json")
+            rig_data = json.loads(rig_path.read_bytes()) if rig_path else {}
+            psd = root / PureWindowsPath(rig_data.get("psd_path") or "model.psd").name
+            refs["reference_image_path"] = qa_reference(root, psd)
+            report = pipeline.run_qa_stage(root, config=qa_cfg, rig_report_path=rig_path,
                                            mcp_client=mcp, gemini_client=planner() if opt.use_visual_review else None,
                                            **refs)
             if not report.passed:
@@ -780,6 +808,7 @@ class PanelState:
                 opt.psd_source + ".psd")
             if not psd:
                 raise ValueError("请先精修生成或上传 PSD")
+            refs["reference_image_path"] = qa_reference(root, psd)
             report = pipeline.run_rig_stage(psd, root, config=rig_cfg, client=mcp, qa=opt.qa,
                                             qa_config=qa_cfg, **refs,
                                             qa_client=planner() if opt.qa and opt.use_visual_review else None)

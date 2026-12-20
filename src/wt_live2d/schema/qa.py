@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from .project import Contract
 from .rig import EditStep
@@ -17,6 +17,16 @@ class QAConfig(Contract):
     use_visual_review: bool = False
     reviewer_model: str = "gemini-4-neon"
     pose_target_long_edge: int = Field(default=1024, gt=0)
+    max_motion_hole_increase_ratio: float = Field(default=0.002, ge=0, le=1)
+    max_bilateral_asymmetry_ratio: float = Field(default=2.5, ge=1.0)
+    bypass_gates: list[str] = Field(default_factory=list)
+    bypass_reason: str | None = None
+
+    @model_validator(mode="after")
+    def validate_bypass(self):
+        if self.bypass_gates and not (self.bypass_reason or "").strip():
+            raise ValueError("bypass_reason is required when bypass_gates is non-empty")
+        return self
 
 
 class PoseMetric(Contract):
@@ -29,9 +39,13 @@ class PoseMetric(Contract):
     interior_hole_ratio: float
     border_clip_ratio: float
     neutral_mae: float | None = None
+    region_mae: dict[str, float] = {}
+    region_change: dict[str, float] = {}
     opaque_frame: bool = False
     passed: bool
     failures: list[str] = []
+    motion_hole_delta: float = 0.0
+    bypassed_gates: list[str] = Field(default_factory=list)
 
 
 class VisualReviewIssue(Contract):
@@ -62,15 +76,24 @@ class QARoundRecord(Contract):
     applied_edits: list[EditStep] = []
     rolled_back: bool = False
     rollback_reason: str | None = None
+    bypassed_gates: list[str] = Field(default_factory=list)
+    bypass_reason: str | None = None
+    diagnostics: dict = Field(default_factory=dict)
 
 
 class QAReport(Contract):
     passed: bool
     rounds_executed: int = Field(ge=1)
     max_repair_rounds: int = Field(ge=0)
+    allow_export_warnings: bool | None = None
+    use_visual_review: bool | None = None
+    min_visual_score: float | None = Field(default=None, ge=0, le=10)
     final_score: float | None = None
     rounds: list[QARoundRecord] = []
     contact_sheet_path: str | None = None
     html_report_path: str | None = None
     postprocess_mae_after: float | None = None
     summary: str
+    edge_sheet_path: str | None = None
+    bypassed_gates: list[str] = Field(default_factory=list)
+    bypass_reason: str | None = None

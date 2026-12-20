@@ -13,6 +13,8 @@ from ..schema.project import LayerManifest, LayerSpec, LayerRole
 from ..schema.split import SplitRunReport
 from .base import write_json
 
+HEAD_PASS_ROLES = frozenset({"face", "eye", "mouth", "hair_front"})
+
 
 def _role(name):
     tokens = re.split(r"[^a-z]+", name.lower())
@@ -34,13 +36,21 @@ def _role(name):
     return "base" if "base" in tokens else "other"
 
 
-def _unpack(psd_path, image_path, root, plan, allow_proportional_rescale):
+def _unpack(psd_path, image_path, root, plan, allow_proportional_rescale, *, crop_box=None):
     from psd_tools import PSDImage
     from psd_tools.constants import BlendMode
 
     psd = PSDImage.open(psd_path)
     with Image.open(image_path) as source:
-        w, h = source.size
+        canvas = source.size
+    w, h = canvas
+    directory = "seethrough_layers"
+    if crop_box is not None:
+        left, top, side = crop_box
+        if side <= 0:
+            raise ValueError("Head crop size must be positive")
+        w = h = side
+        directory = "seethrough_head_layers"
     pw, ph = psd.size
     ox = oy = 0
     if (pw, ph) == (w, h):
@@ -56,12 +66,15 @@ def _unpack(psd_path, image_path, root, plan, allow_proportional_rescale):
         ox, oy = (sz - w) // 2, (sz - h) // 2
     else:
         raise ValueError("See-through PSD and reference dimensions differ")
+    if crop_box is not None:
+        ox -= left
+        oy -= top
     modes = {BlendMode.NORMAL: "normal", BlendMode.MULTIPLY: "multiply",
              BlendMode.LINEAR_DODGE: "linear_dodge", BlendMode.SCREEN: "screen",
              BlendMode.OVERLAY: "overlay"}
     layers = []
     roles = {part.id: part.role for part in plan.layers_front_to_back} if plan else {}
-    (root / "seethrough_layers").mkdir(parents=True, exist_ok=True)
+    (root / directory).mkdir(parents=True, exist_ok=True)
 
     def visit(group, prefix="", opacity=1.0):
         for layer in group:
@@ -69,6 +82,8 @@ def _unpack(psd_path, image_path, root, plan, allow_proportional_rescale):
             alpha = opacity * layer.opacity / 255
             if layer.is_group():
                 visit(layer, prefix + name.replace("/", "_") + "/", alpha)
+                continue
+            if crop_box is not None and _role(name) not in HEAD_PASS_ROLES:
                 continue
             pixels = layer.topil()
             if pixels is None and layer.width == layer.height == 0:
@@ -80,7 +95,7 @@ def _unpack(psd_path, image_path, root, plan, allow_proportional_rescale):
             while any(s.id == key for s in layers):
                 suffix += 1
                 key = f"{stem}_{suffix}"
-            filename = f"seethrough_layers/{len(layers):04d}.png"
+            filename = f"{directory}/{len(layers):04d}.png"
             pixels = pixels.convert("RGBA")
             if sx != 1.0 or sy != 1.0:
                 size = (max(1, round(pixels.width * sx)), max(1, round(pixels.height * sy)))
@@ -96,6 +111,7 @@ def _unpack(psd_path, image_path, root, plan, allow_proportional_rescale):
     visit(psd)
     if not layers:
         raise RuntimeError("See-through PSD contains no valid pixel layers")
+    w, h = canvas
     return LayerManifest(canvas_width=w, canvas_height=h,
                          reference_image=str(Path(image_path).resolve()), layers=layers)
 
@@ -141,8 +157,35 @@ def unpack_seethrough_psd(psd_path, source_image_path, work_dir, plan=None, *,
     return report
 
 
+def unpack_seethrough_head_psd(head_psd_path, source_image_path, crop_box, work_dir, *,
+                               allow_proportional_rescale=True) -> Path:
+    root = Path(work_dir).resolve()
+    head = _unpack(head_psd_path, source_image_path, root, None, allow_proportional_rescale,
+                   crop_box=crop_box)
+    path = root / "seethrough_head_manifest.json"
+    base = root / "seethrough_manifest.json"
+    fine = root / "fine_manifest.json"
+    if base.is_file():
+        # A plan can assign a peripheral role to an otherwise facial PSD name.
+        original = LayerManifest.model_validate_json(base.read_bytes())
+        protected = {s.id for s in original.layers if s.role not in HEAD_PASS_ROLES}
+        used = {s.id for s in original.layers + head.layers}
+        for layer in head.layers:
+            if layer.id in protected:
+                while layer.id in used:
+                    layer.id = "head_" + layer.id
+                used.add(layer.id)
+    write_json(path, head.model_dump())
+    if base.is_file():
+        merged = merge_hybrid_layers(base, path, root, project_only=True)
+        base.write_bytes(merged.read_bytes())
+        if fine.is_file():
+            merge_hybrid_layers(base, fine, root, project_only=True)
+    return path
+
+
 def run_seethrough_split(image_path, plan, work_dir, *, python_exe=None, repo_dir=None,
-                         extra_args=None) -> SplitRunReport:
+                         extra_args=None, head_pass: bool = False) -> SplitRunReport:
     python = Path(python_exe if python_exe is not None else os.getenv("SEETHROUGH_PYTHON", ""))
     repo_dir = repo_dir if repo_dir is not None else os.getenv("SEETHROUGH_REPO")
     repo = Path(repo_dir or ".").resolve()
@@ -152,7 +195,8 @@ def run_seethrough_split(image_path, plan, work_dir, *, python_exe=None, repo_di
                            "to a checkout containing inference/scripts/inference_psd.py")
     root = Path(work_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
-    with staging_directory(root) as tmp:
+
+    def infer(input_path, tmp):
         output = tmp / "result.psd"
         args = extra_args
         if args is None and "SEETHROUGH_ARGS" in os.environ:
@@ -169,7 +213,7 @@ def run_seethrough_split(image_path, plan, work_dir, *, python_exe=None, repo_di
             env.setdefault("HF_HOME", str(repo / ".hf_cache"))
         if not isinstance(args, list) or not all(isinstance(v, str) for v in args):
             raise ValueError("SEETHROUGH_ARGS must be a JSON array of strings")
-        argv = [v.replace("{input}", str(Path(image_path).resolve()))
+        argv = [v.replace("{input}", str(Path(input_path).resolve()))
                 .replace("{output}", str(output)).replace("{out_dir}", str(tmp)) for v in args]
         try:
             subprocess.run([str(python.resolve()), str(script.resolve()), *argv],
@@ -180,9 +224,32 @@ def run_seethrough_split(image_path, plan, work_dir, *, python_exe=None, repo_di
         if len(results) != 1:
             raise RuntimeError(f"See-through must produce one color PSD, found {len(results)}. "
                                "Check SEETHROUGH_ARGS")
-        report = unpack_seethrough_psd(results[0], image_path, root, plan)
-        results[0].replace(root / "seethrough_raw.psd")
-        return report
+        return results[0]
+
+    with staging_directory(root) as tmp:
+        result = infer(image_path, tmp)
+        report = unpack_seethrough_psd(result, image_path, root, plan)
+        result.replace(root / "seethrough_raw.psd")
+    if head_pass:
+        from .image_ops import compute_auto_fit_crops, compute_crop_box, extract_square_crop
+
+        with staging_directory(root) as tmp:
+            with Image.open(image_path) as image:
+                source = image.convert("RGBA")
+            crops = plan.recommended_crops if plan else compute_auto_fit_crops(source)
+            box = compute_crop_box(crops.head_crop, *source.size)
+            fill = (0, 0, 0, 0) if source.getextrema()[3][0] < 255 else (255, 255, 255, 255)
+            crop = tmp / "head.png"
+            Image.fromarray(extract_square_crop(source, box, fill)).save(crop)
+            raw = root / "seethrough_head_raw.psd"
+            infer(crop, tmp).replace(raw)
+            unpack_seethrough_head_psd(raw, image_path, box, root)
+        manifest = LayerManifest.model_validate_json(Path(report.manifest_path).read_bytes())
+        report.generated_layers = [s.id for s in manifest.layers]
+        if (root / "fine_manifest.json").is_file():
+            report.backend = "hybrid"
+        write_json(root / "split_report.json", report.model_dump())
+    return report
 
 
 def merge_hybrid_layers(base_manifest_path, override_manifest_path, out_dir, *, project_only=False) -> Path:

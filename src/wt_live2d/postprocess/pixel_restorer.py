@@ -41,8 +41,12 @@ def composite(layers, reference):
     return np.rint(np.dstack((rgb, alpha)) * 255).clip(0, 255).astype(np.uint8)
 
 
-def quality(image, reference):
-    diff = cv2.absdiff(image[..., :3], reference[..., :3])
+def quality(image, reference, *, white_background=False):
+    def on_white(rgba):
+        rgb = rgba[..., :3].astype(np.uint16)
+        return (255 - ((255-rgb)*rgba[..., 3:4]+127)//255).astype(np.uint8)
+    diff = (cv2.absdiff(on_white(image), on_white(reference)) if white_background else
+            cv2.absdiff(image[..., :3], reference[..., :3]))
     foreground = reference[..., 3] > 0
     mae = float(diff[foreground].mean()) if foreground.any() else 0.0
     return mae, cv2.convertScaleAbs(diff, alpha=5)
@@ -131,3 +135,46 @@ def restore_layers(layers, reference, *, max_shift=None, color_tolerance=45.0):
         if s.opacity > 0:
             blocked |= alpha > 0
     return reports
+
+
+def reference_content(reference):
+    """Artwork pixels: opaque alpha when the reference is transparent, else non-white."""
+    if np.any(reference[..., 3] < 16):
+        return reference[..., 3] > 16
+    return reference[..., :3].min(axis=2) < 245
+
+
+def fill_seams(layers, reference, *, min_alpha=16):
+    """Paint reference pixels into transparent seams enclosed by visible artwork.
+
+    A split can cut one shape along a neighbour's silhouette; after matting the two
+    edges leave a thin gap nobody owns, which reads as a hole in the composite.  The
+    gap goes to the layer touching most of its boundary, coloured from the reference.
+    """
+    h, w = reference.shape[:2]
+    visible = [l for l in sorted(layers, key=lambda l: l.spec.z_index)
+               if l.spec.visible and not l.spec.alternative and l.spec.opacity > 0]
+    if not visible:
+        return {}
+    cover = np.zeros((h, w), np.uint8)
+    for layer in visible:
+        np.maximum(cover, layer.rgba[..., 3], out=cover)
+    count, labels = cv2.connectedComponents((cover <= min_alpha).astype(np.uint8))
+    interior = np.ones(count, bool)
+    interior[0] = False
+    interior[labels[[0, -1], :]] = False
+    interior[labels[:, [0, -1]]] = False
+    seams = interior[labels] & reference_content(reference)
+    if not seams.any():
+        return {}
+    stats = {}
+    for index in range(1, count):
+        region = seams & (labels == index)
+        if not region.any():
+            continue
+        ring = cv2.dilate(region.astype(np.uint8), None).astype(bool) & ~region
+        owner = max(visible, key=lambda l: (int(np.count_nonzero(ring & (l.rgba[..., 3] > min_alpha))),
+                                            l.spec.z_index))
+        owner.rgba[region] = reference[region]
+        stats[owner.spec.id] = stats.get(owner.spec.id, 0) + int(region.sum())
+    return stats

@@ -1,0 +1,397 @@
+"""Rebuild visible pieces from the source and keep independent occluded artwork."""
+import cv2
+import numpy as np
+
+from ..postprocess.edge_cleaner import (refine_layer_edges_topology_safe, solve_reference_matte,
+                                        summarize_edges)
+from ..postprocess.pixel_restorer import Layer
+
+
+def _bounds(mask, extra=0):
+    x, y, w, h = cv2.boundingRect(mask.astype(np.uint8))
+    if not w:
+        raise ValueError("Empty part mask")
+    return np.s_[max(0, y-extra):y+h+extra, max(0, x-extra):x+w+extra]
+
+
+def _grow(mask, n):
+    return cv2.dilate(mask.astype(np.uint8), cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2*n+1, 2*n+1))).astype(bool)
+
+
+def _foreground(ref):
+    return solve_reference_matte(ref)[0] > 0
+
+
+def _key(layer):
+    return layer.spec.id.partition("_")[2]
+
+
+def _inside(key):
+    return key.startswith(("mouth_teeth", "mouth_tongue", "mouth_cavity"))
+
+
+def _extend(rgb, removed):
+    # Extrapolate skin across a moving feature, without painting another eye underneath.
+    if not removed.any() or removed.all():
+        return rgb
+    _, labels = cv2.distanceTransformWithLabels(removed.astype(np.uint8), cv2.DIST_L2, 5,
+                                                labelType=cv2.DIST_LABEL_PIXEL)
+    colors = np.zeros((labels.max()+1, 3), np.uint8)
+    colors[labels[~removed]] = rgb[~removed]
+    return cv2.GaussianBlur(colors[labels], (0, 0), max(1, min(rgb.shape[:2])/64))
+
+
+def rebuild_parts(layers, ref):
+    from ..rigging.roles import classification
+
+    keys = [_key(l) for l in layers]
+    effects = {"shadow_skirt", "shadow_cape", "shadow_neck", "shadow_bangs",
+               "eye_hl_l", "eye_hl_r", "hair_hl", "blush"}
+    if len(set(keys)) != len(keys) or len({l.spec.name for l in layers}) != len(keys):
+        raise ValueError("Duplicate reconstruction keys or PSD names")
+    for key, layer in zip(keys, layers):
+        spec = layer.spec
+        if (not spec.visible or spec.alternative or spec.restore_policy == "keep"
+                or spec.opacity != 1 or (spec.blend_mode != "normal" and key not in effects)
+                or not (classification(spec.id) or key in effects or key in {"crease_l", "crease_r"})):
+            raise ValueError(f"Unsupported or protected layer {spec.id}. Use original layer workflow.")
+    parts = {_key(l): l for l in layers if l.spec.visible and not l.spec.alternative
+             and l.spec.opacity == 1 and l.spec.blend_mode == "normal"}
+    required = {"face_base", "iris_l", "iris_r", "sclera_l", "sclera_r",
+                "mouth_upper_lip", "mouth_lower_lip", "mouth_cavity", "hair_back"}
+    missing = sorted(k for k in required if k not in parts or not np.any(parts[k].rgba[..., 3] >= 128))
+    if missing:
+        raise ValueError("Source reconstruction missing masks: " + ", ".join(missing))
+    matte, src, meta = solve_reference_matte(ref)
+    fg = matte > 0
+    face = parts["face_base"].rgba[..., 3] >= 128
+    roi = _bounds(face)
+    scale = max(1, round(face[roi].shape[1] / 200))
+    # Pupil and catchlights move with the painted iris. A second generated pupil
+    # often covers the entire iris. Shadows and highlights are already in the source.
+    skip = {"pupil_l", "pupil_r", "crease_l", "crease_r"}
+    if "mouth_cavity" in parts:
+        # Avoid stacking three independent, full-width sets of teeth/tongue over the opening.
+        skip.update(("mouth_teeth_upper", "mouth_teeth_lower", "mouth_tongue"))
+    chosen = [l for l in layers if parts.get(_key(l)) is l and _key(l) not in skip]
+    masks = {}
+    for l in chosen:
+        key = _key(l)
+        if _inside(key):
+            continue
+        a = l.rgba[..., 3]
+        mask = a >= 112
+        if key.startswith(("iris_", "sclera_", "lash_", "brow_", "mouth_", "nose")):
+            if not mask.any():
+                continue
+            area = _bounds(mask, scale*5)
+            local = mask[area]
+            if key.startswith(("iris_", "sclera_")):
+                local = _grow(local, scale*2)
+            elif key.startswith("mouth_"):
+                local = _grow(local, scale)
+            elif key.startswith("lash_"):
+                # Only retain line art close to the predicted outline.
+                local = _grow(local, scale) & (src[area].min(2) < 155)
+            elif key.startswith("brow_"):
+                # Soft brows sit higher in luminance than dark lashes; keep continuous strokes.
+                local = _grow(local, scale) & (src[area].min(2) < 188)
+            mask[area] = local
+        masks[key] = mask & fg
+    # Identify long cool-coloured hair by the actual side locks. Do not attach
+    # jacket pixels to hair, or skin behind the fringe to a swinging strand.
+    x0, y0, fw, fh = cv2.boundingRect(face.astype(np.uint8))
+    yy, xx = np.ogrid[:fg.shape[0], :fg.shape[1]]
+    blue = src[..., 2].astype(np.int16) - src[..., 0]
+    cool = (blue > 8) & (src[..., 2] > 93)
+    locks = [k for k in ("side_hair_l", "side_hair_r") if k in masks]
+    cool_hair = len(locks) == 2 and all(np.count_nonzero(cool & masks[k]) > .45*masks[k].sum()
+                                        for k in locks)
+    if cool_hair:
+        for k in (*locks, "temple_l", "temple_r"):
+            if k in masks:
+                masks[k] &= ((yy < y0+fh) & (~face | (blue > -4))) | cool
+        # Merge the duplicate temple generators into the side locks.
+        for side in ("l", "r"):
+            k = "temple_"+side
+            if k in masks:
+                masks["side_hair_"+side] |= masks.pop(k)
+        # A pale lip/skin mask must never own blue hair inside the face ellipse.
+        fringe = (yy < y0 + .43*fh) & face & (blue >= 1)
+        for side, half in (("l", xx < x0+fw*.5), ("r", xx >= x0+fw*.5)):
+            k = "side_hair_"+side
+            masks[k] |= fringe & half & _grow(masks[k], scale*6)
+        for k in (*locks, "hair_crown", "bangs_center"):
+            if k in masks:
+                masks[k] &= ~(face & (blue < -8) & (src[..., 0] > 174))
+        # Retain the lower tips of the fringe as it crosses the forehead.
+        if "bangs_center" in masks:
+            bang = masks["bangs_center"]
+            tips = _grow(bang, 5*scale) & face & (yy < y0+.51*fh)
+            masks["bangs_center"] |= tips & (blue > -7) & fg
+        # Keep ear skin off moving locks, but don't cut an ear-shaped seam
+        # through continuous cool hair where the split masks overlap.
+        for ek in ("ear_l", "ear_r"):
+            if ek in masks:
+                for lk in locks:
+                    masks[lk] &= ~(masks[ek] & ~cool)
+        # Keep eyebrow lines on the skin plane, behind the painted fringe.
+        for side in ("l", "r"):
+            k = "brow_"+side
+            if k in masks:
+                masks[k] &= face & (blue < 7)
+        # Continue the buried cheek contour under the moving side locks.
+        edge = np.zeros_like(fg, np.uint8)
+        cv2.ellipse(edge, (x0+fw//2, y0+int(.53*fh)), (int(.48*fw), int(.39*fh)),
+                    0, 0, 360, 1, -1)
+        cheek = edge.astype(bool) & fg
+    # Cede sleeves from outer_front to the arm layers so sleeves deform as one piece,
+    # while keeping a narrow shoulder-seam overlap on outer_front and dropping sleeve-edge slivers.
+    arm_keys = [k for k in ("arm_l_upper", "arm_r_upper", "arm_l_forearm", "arm_r_forearm") if k in masks]
+    if "outer_front" in masks and arm_keys:
+        arm_union = np.zeros_like(fg)
+        for ak in arm_keys:
+            arm_union |= masks[ak]
+        torso_only = masks["outer_front"] & ~_grow(arm_union, 2*scale)
+        n_c, lbl_c, st_c, _ = cv2.connectedComponentsWithStats(torso_only.astype(np.uint8))
+        if n_c > 1:
+            keep_c = st_c[:, 4] >= max(500, torso_only.sum() // 50)
+            keep_c[0] = False
+            torso_only = keep_c[lbl_c]
+        if torso_only.any():
+            shoulder_lap = _grow(torso_only, 4*scale)
+            masks["outer_front"] = torso_only | (masks["outer_front"] & shoulder_lap)
+    front_hair_backing = None
+    if cool_hair and "hair_crown" in masks:
+        front_hair_backing = masks["hair_crown"].copy()
+        for fk in ("bangs_center", *locks, "hairpins"):
+            if fk in masks:
+                front_hair_backing |= masks[fk]
+        front_hair_backing &= (yy < y0 + .45*fh) & fg
+    # Remove duplicate back accessories only when a foreground copy covers them.
+    if "back_acc" in masks and "hat" in masks:
+        mask = masks["back_acc"]
+        if mask.any() and np.count_nonzero(mask & masks["hat"]) > .90 * mask.sum():
+            masks.pop("back_acc")
+    owner = np.zeros(fg.shape, np.int32)
+    for i, layer in enumerate(chosen, 1):
+        key = _key(layer)
+        if key in masks:
+            owner[masks[key]] = i
+    holes = fg & (owner == 0)
+    if not owner.any() or holes.sum() > .30 * fg.sum():
+        raise ValueError("Insufficient source coverage for reliable reconstruction")
+    if holes.any():
+        # Expand local seams into the nearest piece. Long uncovered hair belongs
+        # on the back plane rather than being welded to a moving sleeve.
+        dist, labels = cv2.distanceTransformWithLabels((owner == 0).astype(np.uint8),
+                                                       cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+        lut = np.zeros(labels.max()+1, np.int32)
+        lut[labels[owner > 0]] = owner[owner > 0]
+        _, y0, fw, fh = cv2.boundingRect(face.astype(np.uint8))
+        # Keep disconnected gaps in the lower body off the swinging hair mesh.
+        near = holes & ((dist <= 5*scale) | (np.arange(len(fg))[:, None] > y0 + 4*fh)
+                        | (src[..., 2].astype(np.int16) - src[..., 0] < 9))
+        if cool_hair:
+            near &= ~((yy > y0 + fh) & cool & (dist > scale*2) & (yy < y0 + 4*fh))
+        owner[near] = lut[labels[near]]
+        for i, l in enumerate(chosen, 1):
+            k = _key(l)
+            if k == "hair_back":
+                owner[holes & ~near] = i
+        del labels, dist, lut
+    if cool_hair:
+        back_index = next(i for i, l in enumerate(chosen, 1) if _key(l) == "hair_back")
+        for i, l in enumerate(chosen, 1):
+            if _key(l) in locks:
+                owner[(owner == i) & (yy > y0+fh) & ~cool] = back_index
+    result = []
+    edge_stats = {}
+    backing = np.zeros_like(fg)
+    semi_layers = 0
+    for i, layer in enumerate(chosen, 1):
+        k = _key(layer)
+        img = layer.rgba
+        if _inside(k):
+            # Only the central opening should move. Cut out stray chroma-key residue.
+            alpha = img[..., 3]
+            valid = alpha >= 160
+            if not valid.any():
+                valid = alpha >= 110
+            if not valid.any():
+                continue
+            box = _bounds(valid)
+            n, labels, stats, _ = cv2.connectedComponentsWithStats(valid[box].astype(np.uint8))
+            main = np.argmax(stats[1:, 4]) + 1
+            keep = labels == main
+            alpha[:] = 0
+            alpha[box] = np.where(keep, 255, 0)
+            rgb_box = img[box][..., :3]
+            # Remove olive/green chroma-key halo on the mouth opening rim.
+            green_rim = keep & (rgb_box[..., 1] > rgb_box[..., 0])
+            if green_rim.any():
+                rgb_box[green_rim, 1] = rgb_box[green_rim, 0]
+            # Keep the editable interior for the opening rig. It is not neutral artwork.
+            result.append(Layer(layer.spec.model_copy(update={"visible": False}), img))
+            continue
+        if k not in masks or not masks[k].any():
+            continue
+        visible = owner == i
+        occupied = masks[k] | visible
+        if k == "hair_back":
+            # Bridge behind the neck using a fan that stays inside the source silhouette.
+            x0, y0, fw, fh = cv2.boundingRect(face.astype(np.uint8))
+            bridge = np.zeros_like(fg, np.uint8)
+            cv2.ellipse(bridge, (x0+fw//2, y0+int(.78*fh)), (int(.66*fw), int(.71*fh)),
+                        0, 0, 360, 1, -1)
+            occupied |= bridge.astype(bool) & fg
+            if cool_hair:
+                occupied &= (yy > y0-.19*fh) | visible
+                # Extend each long lock inward behind the sleeve. Only fill
+                # occluded pixels inside the silhouette, never across open air.
+                long_lock = (yy > y0+1.75*fh) & (yy < y0+3.40*fh) & cool & fg
+                reach = max(1, int(.24*fw))
+                for side in (-1, 1):
+                    band = (xx-x0-fw/2)*side > .67*fw
+                    lock = (long_lock & band).astype(np.uint8)
+                    anchor = 0 if side == 1 else reach
+                    under = cv2.dilate(lock, np.ones((1, reach+1), np.uint8), anchor=(anchor, 0))
+                    occupied |= under.astype(bool) & band & fg
+                    # Join narrow splits between the long outer strand and its
+                    # backing above the curled free ends, keeping tips airy and shelf-free.
+                    span = max(1, int(.08*fw))
+                    joined = cv2.morphologyEx(lock, cv2.MORPH_CLOSE,
+                                              np.ones((1, span*2+1), np.uint8))
+                    occupied |= joined.astype(bool) & (yy < y0+2.72*fh) & band
+                # Smoothly bridge upper back hair down behind the shoulders/upper torso
+                # to the lower long locks without a neck pinch or sharp shoulder ledge.
+                y_upper = max(0, int(y0 + 1.15*fh))
+                y_waist = min(fg.shape[0], int(y0 + 2.25*fh))
+                cx = x0 + fw / 2.0
+                lo_band = (long_lock & (yy < y0 + 2.55*fh))
+                lo_rows = np.flatnonzero(lo_band.any(axis=1))
+                if lo_rows.size:
+                    # Anchor tightly at neck width so shoulder corners stay tucked on head tilt.
+                    up_l, up_r = int(x0 - .22*fw), int(x0 + 1.22*fw)
+                    ly_pts, lx_pts = [y_upper], [up_l]
+                    ry_pts, rx_pts = [y_upper], [up_r]
+                    for row in range(int(lo_rows[0]), min(fg.shape[0], int(y0 + 2.60*fh)), max(4, scale*4)):
+                        xs = np.flatnonzero(lo_band[row])
+                        lxs, rxs = xs[xs < cx], xs[xs >= cx]
+                        if lxs.size >= max(4, 2*scale):
+                            ly_pts.append(row)
+                            lx_pts.append(int(lxs[0]))
+                        if rxs.size >= max(4, 2*scale):
+                            ry_pts.append(row)
+                            rx_pts.append(int(rxs[-1]))
+                    if len(ly_pts) >= 2 and len(ry_pts) >= 2:
+                        ys_b = np.arange(y_upper, y_waist)
+                        l_env = np.minimum.accumulate(np.interp(ys_b, ly_pts, lx_pts))
+                        r_env = np.maximum.accumulate(np.interp(ys_b, ry_pts, rx_pts))
+                        cols = np.arange(fg.shape[1])[None, :]
+                        span_mask = (cols >= l_env[:, None]) & (cols <= r_env[:, None])
+                        occupied[y_upper:y_waist] |= span_mask & fg[y_upper:y_waist]
+        if k.startswith("leg_") and ("skirt_front" in masks or "skirt_inner" in masks):
+            # Extend thighs slightly upward behind the opaque skirt so body lean/lift
+            # never opens a transparent gap under the skirt hem.
+            up = max(1, int(.18*fh))
+            tuck = cv2.dilate(occupied.astype(np.uint8), np.ones((up+1, 1), np.uint8), anchor=(0, up))
+            occupied |= tuck.astype(bool) & fg
+        if cool_hair and k == "hair_crown" and front_hair_backing is not None:
+            occupied |= front_hair_backing
+        if cool_hair and k in locks and "hairpins" in masks:
+            pin_near = masks["hairpins"] & _grow(occupied, 4*scale)
+            occupied |= pin_near
+        if cool_hair and k == "face_base":
+            occupied |= cheek
+        # Occlusion is meaningful only behind solid source pixels. A second
+        # backing under the silhouette would compound its fractional opacity.
+        occupied &= visible | (matte == 255)
+        if not occupied.any():
+            continue
+        area = _bounds(occupied, 8)
+        tile, seen = img[area], visible[area]
+        original = tile[..., 3].copy()
+        # Split artwork supplies geometry only. Start even occluded pixels clean.
+        img.fill(0)
+        local = occupied[area]
+        rim = _grow(local, 2) & _grow(~local, 2)
+        editable = rim & backing[area] & seen
+        transition = editable & (original > 0) & (original < 255)
+        hidden = local & ~seen
+        tile[hidden, 3] = 255
+        tile[seen, 3] = matte[area][seen]
+        tile[transition, 3] = original[transition]
+        tile[local, :3] = src[area][local]
+        if k == "hair_back" and cool_hair:
+            # Sample the shaded locks from the reference, not the discarded
+            # generated back colour. Mirror each side towards the neck.
+            sample = (yy > y0+.62*fh) & (yy < y0+1.19*fh) & cool & (src[..., 2] < 195)
+            sample &= (xx >= x0-.3*fw) & (xx <= x0+1.3*fw)
+            if sample.any():
+                palette = np.percentile(src[sample], [15, 66], axis=0)
+                along = (.5+.35*np.sin((xx-x0)/max(1, fw)*36)+.15*np.cos((xx-x0)/max(1,fw)*81))
+                strip = (palette[0]+(palette[1]-palette[0])*along[..., None]).astype(np.uint8)
+                tile[hidden, :3] = np.broadcast_to(strip, src.shape)[area][hidden]
+                fill = hidden & ~fg[area]
+                if fill.any():
+                    painted = cool[area] & fg[area] & (src[area][..., 2] > 145)
+                    tile[fill, :3] = _extend(src[area], ~painted)[fill]
+        elif k == "face_base":
+            # Inpaint only behind the actual moving masks; preserve blush and natural shading.
+            skin = src[area].copy()
+            unknown = ~seen
+            if cool_hair:
+                # Isolate clean skin donors. Hair outlines and brow shadows
+                # stretched under the fringe otherwise leave hard rectangles.
+                warm = (skin[..., 0] > 194) & (blue[area] < -9) & (skin[..., 1] > 143)
+                donors = seen & warm
+                if donors.sum() > .08*seen.sum():
+                    unknown = ~donors
+            if seen.any():
+                clean = _extend(skin, unknown)
+                # Restrict extrapolation to mid-tone skin instead of stretching hair or lash ink.
+                candidate = skin[seen]
+                skin_colors = candidate[(candidate[:, 0] > candidate[:, 2]) & (candidate[:, 0] > 175)]
+                if len(skin_colors):
+                    mid = np.median(skin_colors, axis=0)
+                    clean = np.clip(clean, mid-19, mid+16)
+                tile[hidden, :3] = clean[hidden]
+                if cool_hair:
+                    # Feather the boundary behind moving eyelids and bangs.
+                    soft = cv2.GaussianBlur(clean, (0, 0), scale*4)
+                    tile[hidden, :3] = soft[hidden]
+        elif k.startswith("sclera_") and seen.any():
+            tile[hidden, :3] = np.median(src[area][seen], axis=0)
+        elif k == "hair_crown" and cool_hair:
+            if hidden.any() and seen.any():
+                # Fill hidden forehead backing with true source front-hair artwork where
+                # available (under bangs/side locks), and extrapolate past hairpins/skin.
+                acc_occ = np.zeros(seen.shape, bool)
+                for ak in ("hairpins", "hat"):
+                    if ak in masks:
+                        acc_occ |= masks[ak][area]
+                hair_src = (seen | (occupied[area] & ~acc_occ & (blue[area] > -6)))
+                ext = _extend(src[area], ~hair_src)
+                tile[hidden, :3] = np.where((hair_src & hidden)[..., None], src[area], ext)[hidden]
+        elif hidden.any() and seen.any():
+            tile[hidden, :3] = _extend(src[area], ~seen)[hidden]
+        # Keep the reference contour and all hidden overlap immutable.
+        refined, info = refine_layer_edges_topology_safe(tile, editable=editable)
+        tile[:] = refined
+        edge_stats[layer.spec.id] = info
+        backing[area] |= tile[..., 3] == 255
+        semi_layers += int(np.any((tile[..., 3] > 0) & (tile[..., 3] < 255)))
+        result.append(layer)
+    if not any(_key(l) == "mouth_cavity" for l in result):
+        raise ValueError("Missing usable mouth interior")
+    return sorted(result, key=lambda l: l.spec.z_index), {
+        "semi_alpha_layers": semi_layers,
+        "edge_defringe": dict(summarize_edges(edge_stats), reference=meta, semi_alpha_layers=semi_layers),
+        "version": 1, "neutral_hidden": ["mouth_cavity"],
+        "cool_hair": bool(cool_hair),
+        "input_layers": len(layers), "output_layers": len(result),
+        "reassigned_pixels": int(holes.sum()), "foreground_pixels": int(fg.sum()),
+        "retired": [l.spec.id for l in layers if l.spec.id not in {r.spec.id for r in result}],
+    }

@@ -3,6 +3,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
+from ..postprocess.edge_cleaner import green_matte
 from ..schema.split import CropBox, RecommendedCrops
 
 
@@ -21,11 +22,20 @@ def compute_auto_fit_crops(image) -> RecommendedCrops:
         return CropBox(x_norm=(x + bw / 2) / w, y_norm=(y + center * bh) / h,
                        size_norm=max(.05, side / max(w, h)))
 
+    def from_bottom(side):
+        # Anchor the lower-body crop to the bottom of the character: the waist
+        # sits well above the canvas midpoint, so a fixed centre clipped the top
+        # of the skirt/shorts for long-legged characters.
+        bottom = min(y + bh, h)
+        center = max(side / 2, bottom - side / 2)
+        return CropBox(x_norm=(x + bw / 2) / w, y_norm=center / h,
+                       size_norm=max(.05, side / max(w, h)))
+
     return RecommendedCrops(
         face_zoom=square(.14, max(.29 * bh, .36 * bw)),
         head_crop=square(.15, max(.41 * bh, .65 * bw)),
         upper_crop=square(.30, max(.68 * bh, 1.06 * bw)),
-        lower_crop=square(.74, max(.60 * bh, 1.06 * bw)),
+        lower_crop=from_bottom(max(.70 * bh, 1.06 * bw)),
     )
 
 
@@ -67,19 +77,20 @@ def clean_native_alpha(rgba, threshold=16):
 def chroma_key_to_rgba(rgb, bg_hex="#00FF00"):
     if bg_hex not in ("#00FF00", "#FF00FF"):
         raise ValueError("unsupported chroma key")
-    colors = np.asarray(rgb, dtype=np.float32)[..., :3]
-    r, g, b = colors.transpose(2, 0, 1)
+    colors = np.asarray(rgb)[..., :3]
     if bg_hex == "#00FF00":
-        spill = g - np.maximum(r, b)
-        key = np.array([0, 1, 0], np.float32)
+        alpha, fg = green_matte(colors, (0, 255, 0))
     else:
-        spill = np.minimum(r, b) - g
+        colors = colors.astype(np.float32)
+        r, g, b = colors.transpose(2, 0, 1)
         key = np.array([1, 0, 1], np.float32)
-    alpha = 255 - np.maximum(spill, 0)
-    _, labels, stats, _ = cv2.connectedComponentsWithStats((alpha >= 16).astype(np.uint8))
+        alpha = 255 - np.maximum(np.minimum(r, b) - g, 0)
+        fg = (colors - (255 - alpha[..., None]) * key) * (255 / np.maximum(alpha[..., None], 1))
+    # Keep faint connected silver strands while rejecting isolated key noise.
+    threshold = 4 if bg_hex == "#00FF00" else 16
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((alpha >= threshold).astype(np.uint8))
     keep = stats[:, cv2.CC_STAT_AREA] >= 10
     keep[0] = False
-    fg = (colors - (255 - alpha[..., None]) * key) * (255 / np.maximum(alpha[..., None], 1))
     out = np.dstack((fg, alpha)).clip(0, 255).round().astype(np.uint8)
     out[~keep[labels]] = 0
     return out

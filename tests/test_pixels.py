@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from wt_live2d.postprocess.edge_cleaner import clean_face_layer, refine_edges_with_matte
-from wt_live2d.postprocess.pixel_restorer import Layer, composite, quality, restore_layers
+from wt_live2d.postprocess.pixel_restorer import Layer, composite, fill_seams, quality, restore_layers
 from wt_live2d.schema.project import LayerSpec
 
 
@@ -151,3 +151,41 @@ def test_face_no_eyes():
     assert stats["eye_pixels"] == 0 and cleaned[7, 8, 0] == 100
     assert cleaned[1, 3, 0] == 0
     np.testing.assert_array_equal(cleaned[..., 3], face[..., 3])
+
+
+def test_fill_seams_paints_enclosed_gap_from_reference():
+    body = layer(100)
+    body.rgba[6:10, 7:9, 3] = 0
+    ref = layer(100).rgba.copy()
+    ref[6:10, 7:9] = [40, 40, 40, 255]
+    assert fill_seams([body], ref) == {"a": 8}
+    assert np.all(body.rgba[6:10, 7:9] == [40, 40, 40, 255])
+    assert body.rgba[0, 0].tolist() == [100, 100, 100, 255]
+
+
+def test_fill_seams_skips_white_reference_gaps():
+    body = layer(100)
+    body.rgba[6:10, 7:9, 3] = 0
+    assert fill_seams([body], layer(255).rgba) == {}
+    assert not body.rgba[6:10, 7:9, 3].any()
+
+
+def test_fill_seams_skips_gaps_open_to_the_canvas_edge():
+    body = layer(100)
+    body.rgba[:, 7:9, 3] = 0
+    ref = layer(100).rgba.copy()
+    ref[:, 7:9] = [40, 40, 40, 255]
+    assert fill_seams([body], ref) == {}
+    assert not body.rgba[:, 7:9, 3].any()
+
+
+def test_fill_seams_gives_gap_to_touching_layer():
+    back, front = layer(100, id="back", z_index=0), layer(120, id="front", z_index=1)
+    back.rgba[4:12, 5:11, 3] = 0
+    front.rgba[4:12, 5:11, :] = 120
+    front.rgba[6:10, 7:9, 3] = 0
+    ref = layer(100).rgba.copy()
+    ref[6:10, 7:9] = [40, 40, 40, 255]
+    assert fill_seams([back, front], ref) == {"front": 8}
+    assert np.all(front.rgba[6:10, 7:9] == [40, 40, 40, 255])
+    assert not back.rgba[6:10, 7:9, 3].any()

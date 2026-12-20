@@ -99,6 +99,7 @@ class Options(Contract):
     mode: Literal["preset", "dynamic"] = "preset"
     intent: str = ""
     backend: Literal["nb3", "nb3-grid", "seethrough"] = "nb3"
+    seethrough_head_pass: bool = False
     grid_preset: Literal["core_face", "essential", "full"] = "core_face"
     layer_ids: list[str] | None = None
     apose: bool = False
@@ -116,6 +117,14 @@ class Options(Contract):
     simulation_presets: list[str] = []
     export_targets: list[str] = ["cmo3", "moc3"]
     rig_targets: list[str] = ["cmo3", "moc3"]
+    back_hair_mode: Literal["SIMULATION", "CLASSIC"] = "SIMULATION"
+    render_face_closeup: bool = True
+    mouth_outline: bool = True
+    head_strength: float = Field(default=0.52, ge=0.0, le=1.5)
+    body_strength: float = Field(default=0.53, ge=0.0, le=1.5)
+    bypass_gates: list[str] = Field(default_factory=list)
+    bypass_reason: str | None = None
+    review_include_audit_sheets: bool = False
     render_poses: bool = True
     save_project: bool = True
     qa: bool = False
@@ -140,6 +149,8 @@ def qa_reference(root, psd):
 def qa_config(opt, reviewer_model):
     """Panel options -> QAConfig; the visual score floor falls back to the schema default."""
     kwargs = dict(use_visual_review=opt.use_visual_review, reviewer_model=reviewer_model,
+                  bypass_gates=opt.bypass_gates, bypass_reason=opt.bypass_reason,
+                  review_include_audit_sheets=opt.review_include_audit_sheets,
                   allow_export_warnings=not opt.fail_on_export_warnings)
     if opt.min_visual_score is not None:
         kwargs["min_visual_score"] = opt.min_visual_score
@@ -755,7 +766,8 @@ class PanelState:
             if opt.backend == "nb3-grid":
                 images.update(grid_preset=opt.grid_preset)
             elif opt.backend == "seethrough":
-                images.update(seethrough_python=cfg.seethrough_python or None,
+                images.update(seethrough_head_pass=opt.seethrough_head_pass,
+                              seethrough_python=cfg.seethrough_python or None,
                               seethrough_repo=cfg.seethrough_repo or None)
             split = pipeline.run_split_stage(client, source, plan, root, backend=opt.backend,
                                              layer_ids=opt.layer_ids, force=opt.force, **images)
@@ -802,6 +814,9 @@ class PanelState:
             return dict(passed=True, rounds=report.rounds_executed)
         rig_cfg = RigConfig(modifiers=opt.modifiers, simulation_presets=opt.simulation_presets,
                             export_targets=opt.rig_targets if action == "run" else opt.export_targets,
+                            back_hair_mode=opt.back_hair_mode, render_face_closeup=opt.render_face_closeup,
+                            mouth_outline=opt.mouth_outline, head_strength=opt.head_strength,
+                            body_strength=opt.body_strength,
                             render_poses=opt.render_poses, save_project=opt.save_project)
         if action == "rig":
             psd = (optional("model.psd") or optional("input.psd")) if opt.psd_source == "auto" else optional(

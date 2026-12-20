@@ -15,6 +15,7 @@ class QAConfig(Contract):
     min_visual_score: float = Field(default=7.5, ge=0, le=10)
     allow_export_warnings: bool = True
     use_visual_review: bool = False
+    review_include_audit_sheets: bool = False
     reviewer_model: str = "gemini-4-neon"
     pose_target_long_edge: int = Field(default=1024, gt=0)
     max_stray_speck_pixels: int = Field(default=64, ge=0)

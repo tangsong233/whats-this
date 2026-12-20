@@ -19,11 +19,23 @@ def _csv(value):
     return [item.strip() for item in value.split(",")]
 
 
-def _qa_config(visual_review, **options):
+def _rig_config(args, **options):
+    return RigConfig(back_hair_mode=args.back_hair_mode, render_face_closeup=not args.no_face_closeup,
+                     mouth_outline=not args.no_mouth_outline, head_strength=args.head_strength,
+                     body_strength=args.body_strength, **options)
+
+
+def _qa_config(args, visual_review, **options):
     from .splitters.gemini_client import planner_model_from_env
 
     return QAConfig(use_visual_review=visual_review,
                     reviewer_model=planner_model_from_env(QAConfig().reviewer_model),
+                    max_motion_hole_increase_ratio=args.max_motion_hole_delta,
+                    max_stray_speck_pixels=args.max_stray_specks,
+                    max_bilateral_asymmetry_ratio=args.max_bilateral_asymmetry,
+                    bypass_gates=[gate for value in args.bypass_gate for gate in _csv(value) if gate],
+                    bypass_reason=args.bypass_reason,
+                    review_include_audit_sheets=args.review_include_audit_sheets,
                     **options)
 
 
@@ -90,6 +102,7 @@ def _generation(args):
         try:
             report = run_split_stage(
                 client, args.image, plan, root, backend=args.backend, nine_view=args.nine_view, grid_preset=args.grid_preset,
+                seethrough_head_pass=args.seethrough_head_pass,
                 native_alpha=not args.chroma_fallback, layer_ids=ids, force=args.force, image_model=model)
         finally:
             _close(client)
@@ -112,8 +125,8 @@ def _generation(args):
                 planner_model=planner, image_model=model, build_psd=not args.no_psd,
                 enable_edge_refine=not args.no_edge_refine, enable_face_clean=not args.no_face_clean,
                 max_shift=args.max_shift, canvas_margin=args.canvas_margin, rebuild_source=args.rebuild_source, rig=args.rig, qa=args.qa,
-                qa_config=_qa_config(args.qa_visual_review),
-                rig_config=RigConfig(export_targets=_csv(args.rig_targets)) if args.rig else None)
+                qa_config=_qa_config(args, args.qa_visual_review),
+                rig_config=_rig_config(args, export_targets=_csv(args.rig_targets)) if args.rig else None)
         finally:
             _close(client)
         print(f"MAE {report.mae_before:.4f} -> {report.mae_after:.4f}")
@@ -182,6 +195,7 @@ def main(argv=None):
     split.add_argument("--backend", choices=("nb3", "nb3-grid", "seethrough"), default="nb3")
     split.add_argument("--grid-preset", choices=presets, default="core_face")
     split.add_argument("--layers")
+    split.add_argument("--seethrough-head-pass", action="store_true")
     split.add_argument("--force", action="store_true")
     run.add_argument("--apose", action="store_true")
     run.add_argument("--rig", action="store_true", help="run PSD2Live after PSD export")
@@ -198,6 +212,11 @@ def main(argv=None):
     rig.add_argument("--no-render", action="store_true")
     rig.add_argument("--no-save-project", action="store_true")
     for command in (rig, run):
+        command.add_argument("--back-hair-mode", choices=("SIMULATION", "CLASSIC"), default="SIMULATION")
+        command.add_argument("--no-face-closeup", action="store_true")
+        command.add_argument("--no-mouth-outline", action="store_true")
+        command.add_argument("--head-strength", type=float, default=0.52)
+        command.add_argument("--body-strength", type=float, default=0.53)
         command.add_argument("--qa", action="store_true", help="check pose quality after rigging")
         command.add_argument("--qa-visual-review", action="store_true", help="enable QA with Gemini")
     qa = commands.add_parser("qa", help="check rendered poses and export diagnostics")
@@ -210,6 +229,13 @@ def main(argv=None):
     qa.add_argument("--visual-review", action="store_true")
     qa.add_argument("--endpoint", help="active PSD2Live MCP endpoint for repairs")
     defaults = QAConfig()
+    for command in (qa, rig, run):
+        command.add_argument("--max-motion-hole-delta", type=float, default=defaults.max_motion_hole_increase_ratio)
+        command.add_argument("--max-stray-specks", type=int, default=defaults.max_stray_speck_pixels)
+        command.add_argument("--max-bilateral-asymmetry", type=float, default=defaults.max_bilateral_asymmetry_ratio)
+        command.add_argument("--bypass-gate", action="append", default=[], help="repeat or comma-separate gate names")
+        command.add_argument("--bypass-reason", help="required with --bypass-gate")
+        command.add_argument("--review-include-audit-sheets", action="store_true")
     qa.add_argument("--max-repair-rounds", type=int, default=defaults.max_repair_rounds)
     qa.add_argument("--max-neutral-mae", type=float, default=defaults.max_neutral_mae)
     qa.add_argument("--max-hole-ratio", type=float, default=defaults.max_interior_hole_ratio)
@@ -243,7 +269,7 @@ def main(argv=None):
             return 0
         if args.command == "qa":
             config = _qa_config(
-                args.visual_review, max_repair_rounds=args.max_repair_rounds,
+                args, args.visual_review, max_repair_rounds=args.max_repair_rounds,
                 max_neutral_mae=args.max_neutral_mae, max_interior_hole_ratio=args.max_hole_ratio,
                 max_border_clip_ratio=args.max_border_clip, min_visual_score=args.min_visual_score,
                 allow_export_warnings=not args.fail_on_export_warnings)
@@ -255,14 +281,15 @@ def main(argv=None):
             print(report.model_dump_json(indent=2))
             return int(not report.passed)
         if args.command == "rig":
-            config = RigConfig(
+            config = _rig_config(
+                args,
                 endpoint=args.endpoint, modifiers=args.modifiers,
                 simulation_presets=_csv(args.presets) if args.presets else [],
                 export_targets=_csv(args.targets), render_poses=not args.no_render,
                 save_project=not args.no_save_project,
             )
             report = run_rig_stage(args.psd, args.out, config=config, qa_client=reviewer,
-                                   qa=args.qa, qa_config=_qa_config(args.qa_visual_review),
+                                   qa=args.qa, qa_config=_qa_config(args, args.qa_visual_review),
                                    nine_view_sheet_path=args.nine_view_sheet)
             print(report.model_dump_json(indent=2))
             return int(any(export.errors for export in report.exports))

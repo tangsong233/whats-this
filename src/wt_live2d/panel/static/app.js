@@ -324,7 +324,9 @@ function options() {
     el.disabled = !!el.closest('[data-for][hidden]');
   }
   $('rigOptions').hidden = !rig;
+  controls.head_strength.disabled = controls.body_strength.disabled = !rig;
   $('review').hidden = !qa;
+  $('headPass').hidden = action !== 'split' || controls.backend.value !== 'seethrough';
   $('gridBackendPreset').hidden = action !== 'split' || controls.backend.value !== 'nb3-grid';
   if (action === 'split') controls.native_alpha.disabled = controls.backend.value !== 'nb3';
   const values = id => all('#' + id + ' input:checked').map(item => item.value);
@@ -335,6 +337,8 @@ function options() {
   for (const field of Array.from($('controls').elements)) {
     if (!field.name || field.closest('[hidden]') || field.disabled) continue;
     if (field.type === 'checkbox') data[field.name] = field.checked;
+    else if (field.name === 'bypass_gates') data[field.name] = field.value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+    else if (field.name === 'bypass_reason') data[field.name] = field.value.trim() || null;
     else if (field.name === 'canvas_margin') data[field.name] = field.value ? field.valueAsNumber / 100 : 0;
     else if (field.type === 'number') data[field.name] = field.value ? field.valueAsNumber : null;
     else data[field.name] = field.value;
@@ -844,6 +848,11 @@ function nineSlots() {
     return card;
   }));
 }
+function bypassNote(record, reason) {
+  const count = record?.bypassed_gates?.length;
+  return count ? ' · 已绕过 ' + count + ' 项软门禁（' + (record.bypass_reason || reason || '原因未记录') + '）' : '';
+}
+
 function reports() {
   nineSlots();
   const post = state.postprocess_report, rig = state.rig_report, qa = state.qa_report;
@@ -853,6 +862,9 @@ function reports() {
     ['contact','qa_contact_sheet.png','质检姿态拼图']
   ]) $(id).replaceChildren(preview(files.get(name)?.url,title));
   $('mae').textContent = post ? 'MAE  '+fixed(post.mae_before)+' → '+fixed(post.mae_after) : '精修结果';
+  const diag = post?.layer_diagnostics;
+  if (diag?.p99_max_channel_diff != null) $('mae').textContent += ' · P99 ' + diag.p99_max_channel_diff;
+  if (diag?.pct_pixels_le8 != null) $('mae').textContent += ' · ≤8 占比 ' + diag.pct_pixels_le8 + '%';
   if (post?.reconstruction?.output_layers) {
     $('mae').textContent += ' · 原画重拆 ' + post.reconstruction.input_layers + ' → ' +
       post.reconstruction.output_layers + ' 层 · 已绑定 ' + (rig?.bound_parts ?? 0) + ' 层';
@@ -863,6 +875,9 @@ function reports() {
     const a = link(model,'下载 model.psd · '+(model.size/1048576).toFixed(1)+' MB');
     a.className = 'link';
     $('download').append(a);
+  }
+  for (const [name, label] of [['pre_rig_cyan.png', '青底预检 ↗'], ['pre_rig_exposure.png', '露底与夹带图 ↗']]) {
+    if (files.has(name)) $('download').append(link(files.get(name), label, false));
   }
   table('offsets',['图层','ΔX','ΔY','回填像素','遮挡保护','去边像素','跳过原因'],
     (post?.layers || []).map(p => [p.id,p.dx,p.dy,p.restored_pixels,p.occluded_protected_pixels,
@@ -880,18 +895,23 @@ function reports() {
     const score = qa.final_score ?? '未评分';
     const review = qa.use_visual_review === false ? '未启用审片' :
       '审片 ' + score + ' / 10 · 门槛 ' + (qa.min_visual_score ?? '未记录');
-    $('verdict').textContent += ' · ' + review + ' · ' + policy;
+    $('verdict').textContent += ' · ' + review + ' · ' + policy + bypassNote(qa);
   }
   $('report').replaceChildren();
   if (qa?.rounds?.some(r => r.pose_metrics?.some(m => m.region_change?.face != null)) &&
       files.has('qa_detail_sheet.png')) {
     $('report').append(link(files.get('qa_detail_sheet.png'), '查看九姿态面部特写 ↗', false));
   }
+  if (files.has('qa_edge_sheet.png')) {
+    $('report').append(link(files.get('qa_edge_sheet.png'), '查看 400% 双底边缘审计 ↗', false));
+  }
   if (files.has('qa_report.html')) $('report').append(link(files.get('qa_report.html'),'打开质检报告 ↗',false));
   const rounds = qa?.rounds || [];
-  table('metrics',['轮次','姿态','有效面积比','空洞比','边界裁切比','中性 MAE','判定'],
+  table('metrics',['轮次','姿态','有效面积比','空洞比','边界裁切比','中性 MAE','动态撕裂Δ','浮尘(px)','判定'],
     rounds.flatMap(r => r.pose_metrics.map(p => [r.round_index,p.pose_name,fixed(p.alpha_ratio),
-      fixed(p.interior_hole_ratio),fixed(p.border_clip_ratio),fixed(p.neutral_mae),p.passed ? '通过' : p.failures.join(' / ')])));
+      fixed(p.interior_hole_ratio),fixed(p.border_clip_ratio),fixed(p.neutral_mae),
+      fixed(p.motion_hole_delta),p.stray_speck_pixels ?? '—',
+      (p.passed ? '通过' : p.failures.join(' / ')) + bypassNote(p, r.bypass_reason || qa.bypass_reason)])));
   $('timeline').replaceChildren(...rounds.map(r => node('li',[
     '第 '+r.round_index+' 轮', r.checkpoint_id, r.passed ? '通过' : '未通过',
     r.visual_review?.summary, ...r.applied_edits.map(e => e.operation), ...r.export_errors, ...r.export_warnings,

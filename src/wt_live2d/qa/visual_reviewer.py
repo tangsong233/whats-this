@@ -1,5 +1,6 @@
 import json
 from io import BytesIO
+from pathlib import Path
 
 from PIL import Image
 
@@ -10,12 +11,17 @@ from ..splitters.gemini_client import GeminiClientProtocol
 def review_renders_with_gemini(client: GeminiClientProtocol, *, contact_sheet_path,
                                pose_metrics, export_errors=None, export_warnings=None,
                                reference_image_path=None, nine_view_sheet_path=None,
-                               model="gemini-4-neon") -> VisualReviewResult:
+                               model="gemini-4-neon", detail_sheet_path=None, edge_sheet_path=None) -> VisualReviewResult:
     if not contact_sheet_path:
         raise ValueError("contact_sheet_path is required")
     images, labels = [], []
-    for label, path in (("pose contact sheet", contact_sheet_path),
-                        ("reference", reference_image_path), ("nine views", nine_view_sheet_path)):
+    inputs = [("pose contact sheet", contact_sheet_path), ("reference", reference_image_path),
+              ("nine views", nine_view_sheet_path)]
+    for label, path in (("facial detail closeup sheet", detail_sheet_path),
+                        ("edge and halo audit 400%", edge_sheet_path)):
+        if path and Path(path).is_file():
+            inputs.append((label, path))
+    for label, path in inputs:
         if path:
             with Image.open(path) as source:
                 buffer = BytesIO()

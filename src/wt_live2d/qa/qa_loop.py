@@ -1,6 +1,7 @@
 """Bounded pose review, checkpointed repair and export verification."""
 
 from decimal import Decimal
+import inspect
 import json
 from pathlib import Path
 
@@ -123,15 +124,17 @@ def run_qa_loop(out_dir, *, config: QAConfig | None = None, render_paths=None,
     if render_paths is None and rig_report:
         render_paths = rig_report.render_paths
     paths = [str(p) for p in render_paths or []]
-    initial_paths = paths
+    viewport = rig_report.face_viewport if rig_report else []
+    face_paths = (rig_report.face_render_paths if rig_report and paths == rig_report.render_paths
+                  and len(viewport) == 4 else [])
+    faces_by_round = {}
+    detail_sheet = root / "qa_detail_sheet.png"
+    include_audits = cfg.use_visual_review and cfg.review_include_audit_sheets
 
-    def detail_options(index, metrics):
+    def detail_options(round_face_paths, metrics):
         options = {"max_bilateral_asymmetry_ratio": cfg.max_bilateral_asymmetry_ratio}
-        if (index == 1 and initial_paths == rig_report.render_paths
-                and len(rig_report.face_render_paths) == len(metrics)
-                and len(rig_report.face_viewport) == 4):
-            options.update(closeup_paths=rig_report.face_render_paths,
-                           closeup_viewport=rig_report.face_viewport)
+        if round_face_paths and len(round_face_paths) == len(metrics):
+            options.update(closeup_paths=round_face_paths, closeup_viewport=viewport)
         return options
 
     defaults = [p.name for p in DEFAULT_QA_POSES]
@@ -165,10 +168,15 @@ def run_qa_loop(out_dir, *, config: QAConfig | None = None, render_paths=None,
         try:
             metrics = inspect_pose_renders(paths, config=cfg, pose_names=names,
                                            reference_image_path=reference_image_path)
+            faces_by_round[index] = face_paths
+            detail_evidence = None
             if rig_report and rig_report.regions:
+                # Missing feature regions can leave a sheet from an earlier round untouched.
+                previous = detail_sheet.stat().st_mtime_ns if include_audits and detail_sheet.is_file() else None
                 inspect_details(metrics, rig_report.regions, reference_image_path,
-                                root / "qa_detail_sheet.png",
-                                **detail_options(index, metrics))
+                                detail_sheet, **detail_options(face_paths, metrics))
+                if include_audits and detail_sheet.is_file() and detail_sheet.stat().st_mtime_ns != previous:
+                    detail_evidence = detail_sheet
             bypassed = apply_soft_gate_bypasses(metrics, cfg)
             diagnostics = {
                 "max_stray_speck_pixels": max((m.stray_speck_pixels for m in metrics), default=0),
@@ -187,11 +195,18 @@ def run_qa_loop(out_dir, *, config: QAConfig | None = None, render_paths=None,
             if cfg.use_visual_review:
                 if gemini_client is None:
                     gemini_client = GoogleGenAIAdapter()
+                evidence = {}
+                if include_audits:
+                    if detail_evidence is not None:
+                        evidence["detail_sheet_path"] = detail_evidence
+                    edge = _edge_audit(current, root, rig_report, reference_image_path)
+                    if edge is not None:
+                        evidence["edge_sheet_path"] = edge
                 current.visual_review = review_renders_with_gemini(
                     gemini_client, contact_sheet_path=sheet, pose_metrics=metrics,
                     export_errors=current.export_errors, export_warnings=current.export_warnings,
                     reference_image_path=reference_image_path, nine_view_sheet_path=nine_view_sheet_path,
-                    model=cfg.reviewer_model)
+                    model=cfg.reviewer_model, **evidence)
                 _verdict(current, round_exports, cfg)
         except (OSError, RuntimeError, ValueError) as exc:
             if checkpoint:
@@ -224,7 +239,16 @@ def run_qa_loop(out_dir, *, config: QAConfig | None = None, render_paths=None,
         try:
             mcp_client.apply_edits(edits, summary=f"wt-live2d qa repair round {index}",
                                    preview_first=True)
-            paths = render_qa_poses(mcp_client, cfg, root / "renders" / f"qa_round_{index+1:02}")
+            round_dir = root / "renders" / f"qa_round_{index+1:02}"
+            paths = render_qa_poses(mcp_client, cfg, round_dir)
+            face_paths = []
+            if (len(viewport) == 4 and all(type(v) is int for v in viewport)
+                    and "viewport_rect" in inspect.signature(render_qa_poses).parameters):
+                face_cfg = cfg.model_copy(update={
+                    "pose_target_long_edge": min(2048, max(1024, cfg.pose_target_long_edge))
+                })
+                face_paths = render_qa_poses(mcp_client, face_cfg, round_dir,
+                                             viewport_rect=tuple(viewport), filename_prefix="face_poses")
             names = defaults
         except (PSD2LiveError, OSError, ValueError) as exc:
             failed_round = QARoundRecord(round_index=index + 1, checkpoint_id=checkpoint,
@@ -237,20 +261,22 @@ def run_qa_loop(out_dir, *, config: QAConfig | None = None, render_paths=None,
     # A failed checkout leaves the live state unknown. Never overwrite saved files then.
     uncertain = last.rollback_reason is not None and not last.rolled_back
     final = last if uncertain else active
+    final_face_paths = faces_by_round.get(final.round_index, [])
     if final is not last:
         build_qa_contact_sheet(final.render_paths, sheet, pose_metrics=final.pose_metrics)
         if rig_report and rig_report.regions:
             inspect_details([m.model_copy(deep=True) for m in final.pose_metrics], rig_report.regions,
-                            reference_image_path, root / "qa_detail_sheet.png",
-                            **detail_options(final.round_index, final.pose_metrics))
+                            reference_image_path, detail_sheet,
+                            **detail_options(final_face_paths, final.pose_metrics))
     if final.round_index > 1 and not uncertain:
         if save_project_path or reexport_targets:
             _publish(mcp_client, root, save_project_path, reexport_targets, exports, final, cfg)
         if rig_report:
             rig_report.exports = exports
             rig_report.render_paths = final.render_paths
-            rig_report.face_render_paths = []
-            rig_report.face_viewport = []
+            rig_report.face_render_paths = final_face_paths
+            if not final_face_paths:
+                rig_report.face_viewport = []
             rig_report.final_state = mcp_client.state
     passed = final.passed and not uncertain
     summary = f"QA {'PASS' if passed else 'FAIL'} after {len(records)} round(s)"

@@ -90,11 +90,11 @@ class Handler(BaseHTTPRequestHandler):
         if not path.is_file():
             raise FileNotFoundError
         if path.name == "qa_report.html" and not download:
-            # The pipeline's standalone report embeds CSS. Keep the original download
-            # intact while serving a CSP-compatible view in the studio.
+            # Older standalone reports embedded CSS. New reports have a plain body.
             html = re.sub(rb"<style>.*?</style>",
-                          b'<link rel="stylesheet" href="/static/styles.css"><body class="qa-document">',
-                          path.read_bytes(), count=1, flags=re.S)
+                          b'<body class="qa-document">', path.read_bytes(), count=1, flags=re.S)
+            html = html.replace(b'<body class="qa-document">',
+                                b'<link rel="stylesheet" href="/static/styles.css"><body class="qa-document">', 1)
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(html)))
@@ -271,6 +271,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.upload(root, resource)
         if method == "POST" and resource == "seethrough/unpack":
             return self.respond(state.unpack_seethrough(root, self.body(256 * MB)))
+        if method == "POST" and resource == "package-vts":
+            data = self.obj(optional=True)
+            if data.keys() - {"mode", "model_name", "pack_zip"}:
+                raise ValueError
+            return self.respond(state.package_vts(root, **data))
         if method == "POST" and resource == "grid-pack":
             data = self.obj(optional=True)
             if data.keys() - {"preset", "layer_ids"}:

@@ -363,17 +363,15 @@ def build_qa_contact_sheet(render_paths, output_path, *, pose_metrics=None, colu
 
 
 def write_qa_html_report(report: QAReport, output_path, *, reference_image_path=None,
-                         heatmap_after_path=None) -> Path:
+                         heatmap_after_path=None, pre_rig_audit=None, layer_diagnostics=None) -> Path:
     output = Path(output_path).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     parts = ['<!doctype html><html lang="en"><meta charset="utf-8"><title>Pose QA</title>',
-             '<style>body{font:16px system-ui;background:#161b24;color:#eef;margin:4% auto;'
-             'max-width:960px}img{max-width:100%}pre{white-space:pre-wrap;overflow-wrap:anywhere}'
-             'td,th{padding:.5em;text-align:left;border-bottom:1px solid #445}</style>',
+             '<body class="qa-document">',
              f'<h1>{escape(report.summary)}</h1>',
              f'<p>Postprocess MAE: {escape(str(report.postprocess_mae_after))}</p>']
     if report.bypassed_gates:
-        parts.append('<section style="border:3px solid orange;padding:1em">'
+        parts.append('<section>'
                      '<h2>Bypassed soft gates</h2>'
                      f'<p>Reason: {escape(report.bypass_reason or "")}</p><ul>')
         parts.extend(f"<li>{escape(f)}</li>" for f in report.bypassed_gates)
@@ -384,10 +382,25 @@ def write_qa_html_report(report: QAReport, output_path, *, reference_image_path=
     minimum = report.min_visual_score if report.min_visual_score is not None else "unknown"
     score = report.final_score if report.final_score is not None else "N/A"
     parts.append(f"<p>Visual review: {review} | Minimum score: {minimum} | Final score: {score}</p>")
+    audit = pre_rig_audit or {}
+    if pre_rig_audit is not None or layer_diagnostics is not None:
+        values = {**(layer_diagnostics or {}), **audit, **(audit.get("structure_checks") or {})}
+        parts.append("<h2>Pre-Rig &amp; Pixel Diagnostics</h2><table>")
+        for key in ("p99_max_channel_diff", "pct_pixels_le8", "imprint_pairs", "max_imprint_corr",
+                    "semi_ring_leak_pixels", "fragmented_layers", "max_layer_components",
+                    "total_far_stray_pixels", "jaw_jitter_pct", "back_hair_face_cov_pct",
+                    "min_visible_texture_ratio"):
+            value = values.get(key, "N/A")
+            if key in ("imprint_pairs", "fragmented_layers") and isinstance(value, (list, dict)):
+                value = len(value)
+            parts.append(f'<tr><th scope="row">{key}</th><td>{escape(str(value))}</td></tr>')
+        parts.append("</table>")
     for title, path, optional in (("Pose review", report.contact_sheet_path, False),
                                   ("Edge &amp; Halo Audit (400%)", report.edge_sheet_path, True),
                                   ("Reference", reference_image_path, True),
-                                  ("Heatmap", heatmap_after_path, True)):
+                                  ("Heatmap", heatmap_after_path, True),
+                                  ("Pre-Rig Cyan Backdrop", audit.get("cyan_preview_path"), True),
+                                  ("Pre-Rig Exposure &amp; Stray Map", audit.get("exposure_map_path"), True)):
         if path:
             image = Path(path)
             if not image.is_absolute() and not image.exists():
@@ -407,7 +420,10 @@ def write_qa_html_report(report: QAReport, output_path, *, reference_image_path=
         parts.append('<h2>Facial detail</h2><img src="qa_detail_sheet.png" alt="Face poses">')
     for record in report.rounds:
         status = "PASS" if record.passed else "FAIL"
-        parts.append(f"<h2>Round {escape(str(record.round_index))} / {status}</h2>"
+        summary = " | ".join(f"{key}: {escape(str(record.diagnostics.get(key, 'N/A')))}"
+                             for key in ("max_motion_hole_delta", "max_stray_speck_pixels",
+                                         "bilateral_asymmetry_ratio"))
+        parts.append(f"<h2>Round {escape(str(record.round_index))} / {status}</h2><p>{summary}</p>"
                      "<table><tr><th>Pose<th>Alpha<th>Holes<th>Clip<th>MAE<th>Specks (px)<th>Result</tr>")
         for m in record.pose_metrics:
             values = [m.pose_name, f"{m.alpha_ratio:.2%}", f"{m.interior_hole_ratio:.2%}",
@@ -422,5 +438,5 @@ def write_qa_html_report(report: QAReport, output_path, *, reference_image_path=
                 parts.append(f"<tr><td>{escape(m.pose_name)}<td colspan=6>{label} / {escape(text)}</tr>")
         details = record.model_dump_json(indent=2, exclude={"pose_metrics"})
         parts.append(f"</table><pre>{escape(details)}</pre>")
-    output.write_text("\n".join(parts + ["</html>", ""]), encoding="utf-8", newline="\n")
+    output.write_text("\n".join(parts + ["</body></html>", ""]), encoding="utf-8", newline="\n")
     return output

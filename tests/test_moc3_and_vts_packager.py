@@ -1,5 +1,6 @@
 import json
 import re
+from pathlib import Path
 import struct
 from zipfile import ZipFile
 
@@ -12,6 +13,7 @@ from wt_live2d.rigging.export_checks import artifact_errors, inspect_moc3_runtim
 from wt_live2d.rigging.moc3_inspector import inspect_texture_bleed, parse_moc3
 from wt_live2d.rigging.vts_packager import (
     build_vtube_config, dilate_transparent_rgb, package_vts_bundle,
+    package_vts_bundle_atomic_replace, resolve_face_box,
 )
 from wt_live2d.schema.rig import ExportTargetReport
 
@@ -297,3 +299,93 @@ def test_icon_without_face_keeps_opaque_edges(workspace):
         with Image.open(dest) as icon:
             assert icon.size == (512, 512)
             assert icon.getchannel("A").getextrema() == (255, 255)
+
+
+def test_face_box_and_cli(source, tmp_path):
+    ref = source / "map.png"
+    assert resolve_face_box(ref, [0, 0, 40, 40]) == (0, 0, 40, 40)
+    assert resolve_face_box(tmp_path / "missing", (0, 0, 40, 40)) is None
+    for box in (None, 1, [0, 1], "1234", [False, 0, 2, 2], [0., 0, 2, 2],
+                [0, 0, 0, 1], [0, 0, 40, 41], [-1, 0, 2, 2]):
+        assert resolve_face_box(ref, box) is None
+    rig = tmp_path / "rig.json"
+    write(rig, dict(regions=dict(face=[10, 12, 16, 18])))
+    args = ["package-vts", "--moc-dir", str(source), "--reference", str(ref), "--rig-report", str(rig), "--out"]
+    for box in ("1,2,3", "0,0,2.0,4", "0,0,41,2"):
+        assert main(args + [str(tmp_path / "bad"), "--face-box", box]) == 1
+    assert main(args + [str(tmp_path / "auto")]) == 0
+    assert main(args + [str(tmp_path / "explicit"), "--face-box", "0,0,4,4"]) == 0
+    with Image.open(tmp_path / "auto/model/icon.png") as icon:
+        assert icon.getpixel((256, 256))[3] == 255
+    with Image.open(tmp_path / "explicit/model/icon.png") as icon:
+        assert icon.getpixel((256, 256))[3] == 0
+
+
+def test_atomic_repackage(source, tmp_path, monkeypatch):
+    out = tmp_path / "vts"
+    package_vts_bundle_atomic_replace(source, out, model_name="old")
+    report = package_vts_bundle_atomic_replace(source, out, mode="mouse", pack_zip=True)
+    assert not (out / "old").exists()
+    assert Path(report["model_dir"]) == out / "model"
+    assert Path(report["zip_path"]).parent == out
+    assert json.loads((out / "_vts_build_report.json").read_bytes()) == report
+    previous = Path(report["zip_path"]).read_bytes()
+    with pytest.raises(ValueError):
+        package_vts_bundle_atomic_replace(source, out, mode="bad")
+    rename = Path.rename
+
+    def fail_publish(self, target):
+        if self.name.startswith(".vts_stage_") and target == out:
+            raise OSError("publish failed")
+        return rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", fail_publish)
+    with pytest.raises(OSError, match="publish failed"):
+        package_vts_bundle_atomic_replace(source, out)
+    assert Path(report["zip_path"]).read_bytes() == previous
+    assert not list(tmp_path.glob(".vts_*"))
+
+
+def test_partial_cleanup_restores_previous_tree(source, tmp_path, monkeypatch):
+    import shutil
+
+    out = tmp_path / "vts"
+    package_vts_bundle_atomic_replace(source, out, model_name="Demo", pack_zip=True)
+    previous = {path.relative_to(out): path.read_bytes() for path in out.rglob("*") if path.is_file()}
+    remove = shutil.rmtree
+
+    def interrupted(directory, *args, **kwargs):
+        if Path(directory).name.startswith(".vts_old_"):
+            (directory / "Demo_VTS_share.zip").unlink()
+            remove(directory / "Demo")
+            raise PermissionError("locked preset")
+        return remove(directory, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", interrupted)
+    with pytest.raises(PermissionError, match="locked preset"):
+        package_vts_bundle_atomic_replace(source, out, mode="mouse")
+    assert previous == {path.relative_to(out): path.read_bytes() for path in out.rglob("*") if path.is_file()}
+    assert not list(tmp_path.glob(".vts_*"))
+
+
+def test_rig_packages_current_export(source, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from wt_live2d.orchestrator.pipeline import run_rig_stage
+
+    rig = SimpleNamespace(exports=[ExportTargetReport(target="moc3", output_path=str(source / "model.moc3"))],
+                          regions={"face": [0, 0, 4, 4]})
+    monkeypatch.setattr("wt_live2d.rigging.auto_rigger.run_auto_rig", lambda *a, **kw: rig)
+    (tmp_path / "model_reference.png").write_bytes((source / "map.png").read_bytes())
+    out = tmp_path / "exports/vts"
+    psd = tmp_path / "model.psd"
+    run_rig_stage(psd, tmp_path)
+    assert not out.exists()
+    rig.exports[0].errors.append("failed")
+    run_rig_stage(psd, tmp_path, package_vts=True)
+    assert not out.exists()
+    rig.exports[0].errors.clear()
+    run_rig_stage(psd, tmp_path, package_vts=True, vts_mode="mouse", vts_pack_zip=True, vts_name="Demo")
+    with ZipFile(out / "Demo_VTS_share.zip") as archive:
+        assert archive.read("Demo/Demo.vtube.json") == archive.read("_presets/Demo.mouse.vtube.json")
+    with Image.open(out / "Demo/icon.png") as icon:
+        assert icon.getpixel((256, 256))[3] == 0

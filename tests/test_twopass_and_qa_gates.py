@@ -260,3 +260,31 @@ def test_edge_audit_rejects_invalid_unscaled_face(workspace, face):
     with Image.open(actual) as sheet:
         top = sheet.crop((0, 0, sheet.width, sheet.height//2))
         assert any(color == (0, 0, 255) for _, color in top.getcolors())
+
+
+def test_qa_pre_rig_diagnostics(workspace):
+    folder = workspace / "post"
+    folder.mkdir()
+    for name in ("cyan.png", "map.png"):
+        Image.new("RGBA", (80, 80), "cyan").save(folder / name)
+    post = folder / "postprocess_report.json"
+    post.write_text(json.dumps(dict(
+        layer_diagnostics=dict(p99_max_channel_diff=17, pct_pixels_le8=99.5),
+        pre_rig_audit=dict(cyan_preview_path="cyan.png", exposure_map_path="map.png",
+                           imprint_pairs=[{}, {}], max_imprint_corr=.85,
+                           structure_checks=dict(semi_ring_leak_pixels=3, fragmented_layers=["hair"],
+                                                 max_layer_components=4, total_far_stray_pixels=16,
+                                                 jaw_jitter_pct=2, back_hair_face_cov_pct=3,
+                                                 min_visible_texture_ratio=.9)))), encoding="utf8")
+    report = run_qa_loop(workspace, render_paths=[folder / "cyan.png"], pose_names=["neutral"],
+                         postprocess_report_path=post)
+    html = Path(report.html_report_path).read_text(encoding="utf8")
+    assert "<h2>Pre-Rig &amp; Pixel Diagnostics</h2><table>" in html
+    assert "Pre-Rig Cyan Backdrop" in html and "Pre-Rig Exposure &amp; Stray Map" in html
+    assert html.count("data:image/png;base64,") >= 2
+    for key, value in (("imprint_pairs", 2), ("fragmented_layers", 1), ("pct_pixels_le8", 99.5),
+                       ("total_far_stray_pixels", 16), ("min_visible_texture_ratio", .9)):
+        assert f"{key}</th><td>{value}</td>" in html
+    assert all(key in html for key in ("max_motion_hole_delta", "max_stray_speck_pixels",
+                                       "bilateral_asymmetry_ratio"))
+    assert all(token not in html for token in ("<style", "style=", "<script", "innerHTML"))

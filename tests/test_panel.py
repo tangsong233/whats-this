@@ -1167,3 +1167,46 @@ def test_structure_gate_summary(panel):
     assert "' · 碎裂图层 ' + checks.fragmented_layers.length + ' 个 (max ' + checks.max_layer_components" in summary
     assert "checks?.fragmented_layers?.length === 0 && audit?.scale > 0" in summary
     assert "' · 碎裂 0'" in summary
+
+
+def test_package_vts_http(panel, workspace):
+    from test_moc3_and_vts_packager import binary
+
+    create(panel)
+    endpoint = PROJECT + "/package-vts"
+    request = panel.build_request("POST", endpoint, json={})
+    del request.headers["X-WT-Panel"]
+    assert panel.send(request).status_code == 403
+    assert panel.post(endpoint, headers={"Origin": "https://example.invalid"}, json={}).status_code == 403
+    assert panel.post(endpoint, json={}).status_code == 400
+    root = workspace / "projects/studio"
+    folder = root / "exports/moc3"
+    folder.mkdir(parents=True)
+    (folder / "model.moc3").write_bytes(binary())
+    (folder / "model.model3.json").write_text(json.dumps({
+        "FileReferences": {"Moc": "model.moc3", "Textures": ["texture.png"]}
+    }), encoding="utf8")
+    image = Image.new("RGBA", (64, 64))
+    image.paste("red", (16, 16, 48, 48))
+    image.save(folder / "texture.png")
+    image.save(root / "source.png")
+    (root / "rig_report.json").write_text('{"regions":{"face":[0,0,100,100]}}', encoding="utf8")
+    for bad in ({"out": "bad"}, {"mode": "bad"}, {"model_name": ""}, {"model_name": "../bad"},
+                {"model_name": 123}, {"pack_zip": 1}):
+        response = panel.post(endpoint, json=bad)
+        assert response.status_code == 400 and "error" in response.json()
+    for mode in ("face", "mouse", "face"):
+        response = panel.post(endpoint, json={"mode": mode, "model_name": "Demo"})
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["mode"] == mode and result["zip_crc_ok"]
+        assert panel.get(result["zip_url"]).content.startswith(b"PK")
+        assert panel.get(result["icon_url"]).status_code == 200
+        assert panel.get(result["vtube_url"]).json() == panel.get(result["preset_urls"][mode]).json()
+        snapshot = panel.get(PROJECT + "/state").json()
+        assert snapshot["vts_package"] == result
+        info = snapshot["moc3_info"]
+        assert info["counts"]["parameters"] == 2 and info["texture_bleed"]["rim_pixels"] > 0
+        assert "model_dir" not in result and "zip_path" not in result
+        assert str(workspace) not in str([info, result]).replace(chr(92)*2, chr(92))
+    assert panel.post(endpoint, json={"pack_zip": False}).json()["zip_url"] is None

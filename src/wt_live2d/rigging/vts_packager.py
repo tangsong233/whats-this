@@ -1,10 +1,12 @@
 """Assemble a self-contained VTube Studio export without changing its inputs."""
 
 import json
+from collections.abc import Sequence
+from numbers import Integral
 import shutil
 import uuid
 from pathlib import Path, PureWindowsPath
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import cv2
@@ -123,13 +125,36 @@ def build_vtube_config(moc_info: dict, model3_filename: str, model_name: str, *,
                 Hotkeys=hotkeys)
 
 
+def _valid_box(size, box):
+    if (not isinstance(box, Sequence) or isinstance(box, (bytes, bytearray))
+            or len(box) != 4 or any(isinstance(n, bool) or not isinstance(n, Integral) for n in box)):
+        return None
+    x0, y0, x1, y1 = map(int, box)
+    if 0 <= x0 < x1 <= size[0] and 0 <= y0 < y1 <= size[1]:
+        return x0, y0, x1, y1
+    return None
+
+
+def resolve_face_box(reference_image, face_box):
+    if reference_image is None or face_box is None:
+        return None
+    try:
+        if isinstance(reference_image, Image.Image):
+            return _valid_box(reference_image.size, face_box)
+        with Image.open(reference_image) as image:
+            return _valid_box(image.size, face_box)
+    except (OSError, TypeError, ValueError, AttributeError, OverflowError, Image.DecompressionBombError):
+        return None
+
+
 def _icon(source, box, destination):
     with Image.open(source) as image:
         image = image.convert("RGBA")
     if box is not None:
-        x0, y0, x1, y1 = box
-        if not (0 <= x0 < x1 <= image.width and 0 <= y0 < y1 <= image.height):
+        valid = _valid_box(image.size, box)
+        if valid is None:
             raise ValueError("Invalid face_box")
+        x0, y0, x1, y1 = valid
         side = max(x1 - x0, y1 - y0) * 1.5
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
     else:
@@ -201,6 +226,14 @@ def _bleed(path):
     return stats
 
 
+def validate_model_name(name):
+    if (not isinstance(name, str) or not name.strip() or name.startswith(".")
+            or any(ord(c) < 32 for c in name) or name.strip(" .") != name or PureWindowsPath(name).name != name
+            or PureWindowsPath(name).is_reserved() or any(c in name for c in '<>:"|?*')
+            or name.lower() in ("_presets", "_qa", "_vts_build_report.json")):
+        raise ValueError("Invalid model name")
+
+
 def package_vts_bundle(moc_dir, out_dir, *, model_name=None, mode="face", reference_image=None,
                        face_box=None, bleed_textures=True, pack_zip=False) -> dict:
     root, out = Path(moc_dir).resolve(), Path(out_dir).resolve()
@@ -213,10 +246,7 @@ def package_vts_bundle(moc_dir, out_dir, *, model_name=None, mode="face", refere
     if entry != entries[0]:
         raise ValueError("Linked model entries are not supported")
     name = entry.name.removesuffix(".model3.json") if model_name is None else model_name
-    if (not name or name.strip(" .") != name or PureWindowsPath(name).name != name
-            or PureWindowsPath(name).is_reserved() or any(c in name for c in '<>:"|?*')
-            or name.lower() in ("_presets", "_qa", "_vts_build_report.json")):
-        raise ValueError("Invalid model name")
+    validate_model_name(name)
     refs, info, _ = _validate(entry)
     expressions = [item["File"] for item in refs.get("Expressions", [])]
     icon = "icon.png" if reference_image is not None or face_box is not None else ""
@@ -275,3 +305,58 @@ def package_vts_bundle(moc_dir, out_dir, *, model_name=None, mode="face", refere
                 (out / item).rename(stage / item)
             raise
     return report
+
+
+def _remove_previous(old):
+    # rmtree can fail after deleting some members (e.g. an open ZIP on Windows).
+    # Keep an uncompressed, delete-on-close copy until removal has finished.
+    with TemporaryFile(dir=old.parent, prefix=".vts_backup_") as backup:
+        with ZipFile(backup, "w", strict_timestamps=False) as archive:
+            for path in old.rglob("*"):
+                if path.is_symlink() or path.is_junction():
+                    raise ValueError("Linked bundle members are not supported")
+                archive.write(path, path.relative_to(old).as_posix())
+        try:
+            shutil.rmtree(old)
+        except BaseException:
+            old.mkdir(exist_ok=True)
+            with ZipFile(backup) as archive:
+                for member in archive.namelist():
+                    if not (old / member).exists():
+                        archive.extract(member, old)
+            raise
+
+
+def package_vts_bundle_atomic_replace(moc_dir, out_dir, **kwargs):
+    """Keep the current tree until the replacement and final report are ready."""
+    dest = Path(out_dir)
+    if dest.is_symlink() or dest.is_junction() or (dest.exists() and not dest.is_dir()):
+        raise ValueError("Invalid bundle destination")
+    dest, source = dest.resolve(), Path(moc_dir).resolve()
+    if dest.is_relative_to(source) or source.is_relative_to(dest):
+        raise ValueError("Source and output must be separate")
+    stage = dest.with_name(".vts_stage_" + uuid.uuid4().hex)
+    old = dest.with_name(".vts_old_" + uuid.uuid4().hex)
+    stage.mkdir(parents=True)
+    try:
+        report = package_vts_bundle(source, stage, **kwargs)
+        report["model_dir"] = str(dest / report["model_name"])
+        if report["zip_path"]:
+            report["zip_path"] = str(dest / Path(report["zip_path"]).name)
+        _write(stage / "_vts_build_report.json", report)
+        if dest.exists():
+            dest.rename(old)
+        try:
+            stage.rename(dest)
+            if old.exists():
+                _remove_previous(old)
+        except BaseException:
+            if old.exists():
+                if dest.exists():
+                    dest.rename(stage)
+                old.rename(dest)
+            raise
+        return report
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)

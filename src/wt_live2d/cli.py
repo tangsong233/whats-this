@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import sys
 
@@ -126,6 +127,8 @@ def _generation(args):
                 enable_edge_refine=not args.no_edge_refine, enable_face_clean=not args.no_face_clean,
                 max_shift=args.max_shift, canvas_margin=args.canvas_margin, rebuild_source=args.rebuild_source, rig=args.rig, qa=args.qa,
                 qa_config=_qa_config(args, args.qa_visual_review),
+                package_vts=args.package_vts, vts_mode=args.vts_mode,
+                vts_pack_zip=args.vts_pack_zip, vts_name=args.vts_name,
                 rig_config=_rig_config(args, export_targets=_csv(args.rig_targets)) if args.rig else None)
         finally:
             _close(client)
@@ -164,6 +167,8 @@ def main(argv=None):
     package.add_argument("--name")
     package.add_argument("--mode", choices=("face", "mouse"), default="face")
     package.add_argument("--reference", type=Path)
+    package.add_argument("--face-box")
+    package.add_argument("--rig-report", type=Path)
     package.add_argument("--no-bleed", action="store_true")
     package.add_argument("--pack-zip", action="store_true")
     motion = commands.add_parser("audit-motion", help="audit a sampled mesh or contact trace")
@@ -252,6 +257,10 @@ def main(argv=None):
     rig.add_argument("--no-render", action="store_true")
     rig.add_argument("--no-save-project", action="store_true")
     for command in (rig, run):
+        command.add_argument("--package-vts", action="store_true")
+        command.add_argument("--vts-mode", choices=("face", "mouse"), default="face")
+        command.add_argument("--vts-pack-zip", action="store_true")
+        command.add_argument("--vts-name")
         command.add_argument("--back-hair-mode", choices=("SIMULATION", "CLASSIC"), default="SIMULATION")
         command.add_argument("--no-face-closeup", action="store_true")
         command.add_argument("--no-mouth-outline", action="store_true")
@@ -294,10 +303,22 @@ def main(argv=None):
     reviewer = None
     try:
         if args.command == "package-vts":
-            from .rigging.vts_packager import package_vts_bundle
+            from .rigging.vts_packager import package_vts_bundle, resolve_face_box
+
+            box = None
+            if args.face_box is not None:
+                fields = args.face_box.split(",")
+                if len(fields) != 4 or not all(re.fullmatch(r"[+-]?[0-9]+", n.strip()) for n in fields):
+                    raise ValueError("Invalid face_box")
+                box = tuple(map(int, fields))
+            elif args.reference and args.rig_report:
+                data = json.loads(args.rig_report.read_bytes())
+                regions = data.get("regions") if isinstance(data, dict) else None
+                if isinstance(regions, dict):
+                    box = resolve_face_box(args.reference, regions.get("face"))
             report = package_vts_bundle(
                 args.moc_dir, args.out, model_name=args.name, mode=args.mode,
-                reference_image=args.reference, bleed_textures=not args.no_bleed, pack_zip=args.pack_zip,
+                reference_image=args.reference, face_box=box, bleed_textures=not args.no_bleed, pack_zip=args.pack_zip,
             )
             print(json.dumps({k: report[k] for k in ("model_dir", "mode", "zip_path", "warnings")}))
             return 0
@@ -345,6 +366,8 @@ def main(argv=None):
                 save_project=not args.no_save_project,
             )
             report = run_rig_stage(args.psd, args.out, config=config, qa_client=reviewer,
+                                   package_vts=args.package_vts, vts_mode=args.vts_mode,
+                                   vts_pack_zip=args.vts_pack_zip, vts_name=args.vts_name,
                                    reference_image_path=args.reference,
                                    postprocess_report_path=args.postprocess_report,
                                    qa=args.qa, qa_config=_qa_config(args, args.qa_visual_review),

@@ -344,6 +344,7 @@ function options() {
     else data[field.name] = field.value;
   }
   if (rig) {
+    if (data.vts_package) data.vts_mode = $('vtsMode').value;
     data.simulation_presets = values('presets');
     data[action === 'run' ? 'rig_targets' : 'export_targets'] = values('targets');
   }
@@ -355,6 +356,7 @@ options();
 function availability() {
   const locked = !current || !!active || uploading;
   for (const id of ['run','drop','choosePsd']) $(id).disabled = locked;
+  $('packVts').disabled = locked || !state.moc3_info;
   $('create').disabled = uploading;
   $('unpackSeethrough').disabled = locked || !state.source;
   $('gridPreset').disabled = locked || !state.plan;
@@ -451,6 +453,8 @@ async function projects(preferred) {
 }
 
 async function switchProject(id) {
+  $('vtsName').value = '';
+  $('vtsMode').value = 'face';
   $('gridStatus').textContent = $('flowStatus').textContent = $('nineStatus').textContent = '';
   $('gridPreset').value = 'core_face';
   delete $('gridSheets').dataset.pack;
@@ -853,7 +857,55 @@ function bypassNote(record, reason) {
   return count ? ' · 已绕过 ' + count + ' 项软门禁（' + (record.bypass_reason || reason || '原因未记录') + '）' : '';
 }
 
+$('packVts').addEventListener('click', () => flowTask(async () => {
+  $('vtsStatus').textContent = '正在外扩贴图并校验 ZIP…';
+  try {
+    await api(path('package-vts'), 'POST', {
+      mode: $('vtsMode').value, model_name: $('vtsName').value.trim() || null, pack_zip: true
+    });
+    $('vtsStatus').textContent = '打包完成';
+  } catch (error) {
+    $('vtsStatus').textContent = '打包失败，请检查模型和导出设置';
+    throw error;
+  }
+}));
+
+function vtsReport() {
+  const info = state.moc3_info, pack = state.vts_package;
+  const pct = stats => stats?.rim_nonblack_pct == null ? '—' : fixed(stats.rim_nonblack_pct) + '%';
+  const counts = info?.counts || {};
+  $('moc3Status').textContent = info
+    ? 'Cubism MOC3 v' + info.version + ' · Parts ' + (counts.parts ?? '—') +
+      ' · ArtMeshes ' + (counts.art_meshes ?? '—') + ' · Params ' + (counts.parameters ?? '—') +
+      ' · 4px 外扩率 ' + pct(info.texture_bleed) +
+      (info.is_placeholder ? ' · 占位模型' : '') + (info.errors.length ? ' · ' + info.errors.join(' / ') : '')
+    : '请先导出 moc3 模型';
+  const zip = $('vtsZip'), previewBox = $('vtsPreview');
+  zip.hidden = !pack?.zip_url;
+  zip.removeAttribute('href');
+  if (pack?.zip_url) zip.href = pack.zip_url + '&download=1';
+  previewBox.replaceChildren();
+  $('vtsStatus').textContent = pack ? pack.model_name + ' · ' + (pack.mode === 'face' ? '面捕' : '鼠标') +
+    ' · ' + pack.file_count + ' 个文件' + (pack.zip_crc_ok ? ' · ZIP 校验通过' : '') +
+    (pack.warnings.length ? ' · ' + pack.warnings.length + ' 条警告' : '') : '尚未打包';
+  if (!pack) return;
+  if (pack.icon_url) {
+    const icon = node('img');
+    icon.src = pack.icon_url;
+    icon.alt = 'VTS 模型头像';
+    previewBox.append(icon);
+  }
+  if (pack.vtube_url) previewBox.append(link({url: pack.vtube_url}, '当前 .vtube.json'));
+  for (const [mode, url] of Object.entries(pack.preset_urls)) {
+    if (url) previewBox.append(link({url}, '_presets/' + mode));
+  }
+  for (const [file, stats] of Object.entries(pack.textures)) {
+    previewBox.append(node('small', file + ' · 4px 外扩率 ' + pct(stats.before) + ' → ' + pct(stats.after)));
+  }
+}
+
 function reports() {
+  vtsReport();
   nineSlots();
   const post = state.postprocess_report, rig = state.rig_report, qa = state.qa_report;
   for (const [id,name,title] of [

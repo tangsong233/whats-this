@@ -159,10 +159,14 @@ def test_cli_options(monkeypatch, tmp_path, action, target):
             "--bypass-reason", "manual", "--review-include-audit-sheets"]
     if action != "qa":
         args += ["--psd", "model.psd"] if action == "rig" else ["--image", "source.png", "--rig"]
+        args += ["--package-vts", "--vts-mode", "mouse", "--vts-pack-zip", "--vts-name", "Demo"]
         args += ["--qa", "--back-hair-mode", "CLASSIC", "--no-face-closeup", "--no-mouth-outline",
                  "--head-strength", "1.1", "--body-strength", ".4"]
     assert cli.main(args) == 0
     options = stage.call_args.kwargs
+    if action != "qa":
+        assert options["package_vts"] and options["vts_pack_zip"]
+        assert options["vts_name"] == "Demo" and options["vts_mode"] == "mouse"
     if action != "qa":
         check(options["rig_config" if action == "run" else "config"], RIG)
     check(options["config" if action == "qa" else "qa_config"],
@@ -210,8 +214,10 @@ def test_panel_execute(tmp_path, monkeypatch, action, target):
     (tmp_path / "model.psd").touch()
     stage = Mock(return_value=Mock(exports=[], passed=True))
     monkeypatch.setattr(jobs.pipeline, target, stage)
-    execute(tmp_path, action, dict(**RIG, **QA, rig=True, qa=True))
+    execute(tmp_path, action, dict(**RIG, **QA, rig=True, qa=True, vts_package=True, vts_mode="mouse"))
     options = stage.call_args.kwargs
+    if action != "qa":
+        assert options["package_vts"] and options["vts_pack_zip"] and options["vts_mode"] == "mouse"
     if action != "qa":
         check(options["rig_config" if action == "run" else "config"], RIG)
     check(options["config" if action == "qa" else "qa_config"], QA)
@@ -236,12 +242,14 @@ def test_panel_static():
     html = (static / "index.html").read_text("utf8")
     js = (static / "app.js").read_text("utf8")
     assert not re.search(r"<style\b|\s(?:style|on\w+)\s*=|<script\b(?![^>]*\bsrc=)", html, re.I)
-    for field in [*RIG, *QA, "seethrough_head_pass"]:
+    for field in [*RIG, *QA, "seethrough_head_pass", "vts_package"]:
         assert html.count(f'name="{field}"') == 1
     for field in ["mouth_outline", "render_face_closeup"]:
         assert re.search(f'name="{field}"[^>]*checked', html)
     assert "action !== 'split' || controls.backend.value !== 'seethrough'" in js
-    for item in ["pre_rig_cyan.png", "pre_rig_exposure.png", "qa_edge_sheet.png", "p99_max_channel_diff",
+    for key in ("vtsBox", "vtsMode", "vtsName", "packVts", "vtsZip", "vtsStatus", "vtsPreview", "moc3Status"):
+        assert html.count(f'id="{key}"') == 1
+    for item in ["package-vts", "moc3_info", "vts_package", "pre_rig_cyan.png", "pre_rig_exposure.png", "qa_edge_sheet.png", "p99_max_channel_diff",
                  "pct_pixels_le8", "motion_hole_delta", "stray_speck_pixels", "bypassed_gates",
                  "bypass_reason", "动态撕裂Δ", "浮尘(px)", "已绕过", "400% 双底边缘审计"]:
         assert item in js

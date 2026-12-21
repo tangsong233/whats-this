@@ -2,6 +2,7 @@
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 import json
+import math
 import os
 from pathlib import Path, PureWindowsPath
 from queue import Queue
@@ -18,6 +19,8 @@ from ..orchestrator import pipeline
 from ..postprocess.psd_builder import staging_directory
 from ..splitters import grid_pack, seethrough_adapter
 from ..rigging import psd2live_mcp
+from ..rigging.moc3_inspector import inspect_texture_bleed, parse_moc3
+from ..rigging.vts_packager import package_vts_bundle_atomic_replace, resolve_face_box, validate_model_name
 from ..rigging.psd2live_mcp import PSD2LiveMCPClient, PSD2LiveError
 from ..schema.project import Contract
 from ..schema.qa import QAConfig
@@ -96,6 +99,8 @@ class PanelRuntimeConfig(Contract):
 
 
 class Options(Contract):
+    vts_package: bool = False
+    vts_mode: Literal["face", "mouse"] = "face"
     mode: Literal["preset", "dynamic"] = "preset"
     intent: str = ""
     backend: Literal["nb3", "nb3-grid", "seethrough"] = "nb3"
@@ -507,6 +512,86 @@ class PanelState:
             return dict(data, sheet_url=self._url(root, data["sheet_path"]),
                         saved_url=self._url(root, data["saved_path"]))
 
+    def package_vts(self, root, *, mode="face", model_name=None, pack_zip=True) -> dict:
+        with self.lock:
+            self.idle()
+            self._check_links(root)
+            if mode not in ("face", "mouse") or not isinstance(pack_zip, bool):
+                raise ValueError("打包参数无效")
+            if model_name is not None:
+                validate_model_name(model_name)
+                if self.config.redact(model_name) != model_name:
+                    raise ValueError("模型名称无效")
+            directory = root / "exports" / "moc3"
+            entries = [f for f in directory.rglob("*.model3.json") if f.is_file()]
+            if len(entries) != 1:
+                raise ValueError("尚未导出 moc3 模型")
+            ref = qa_reference(root, root / "model.psd")
+            rig = root / "rig_report.json"
+            data = json.loads(rig.read_bytes()) if rig.is_file() else {}
+            regions = data.get("regions") if isinstance(data, dict) else None
+            face = regions.get("face") if isinstance(regions, dict) else None
+            report = package_vts_bundle_atomic_replace(
+                entries[0].parent, root / "exports" / "vts", model_name=model_name or root.name,
+                mode=mode, reference_image=ref, face_box=resolve_face_box(ref, face),
+                bleed_textures=True, pack_zip=pack_zip)
+            return self._public_vts(root, report)
+
+    def _messages(self, items):
+        return [self.config.redact(msg) if not re.search(r"[:/\\]|sk-|Bearer ", msg, re.I)
+                else "详见本地诊断报告" for msg in items if isinstance(msg, str)]
+
+    def _numbers(self, data):
+        return {k: v for k, v in data.items() if re.fullmatch("[a-z][a-z0-9_]*", k)
+                and self.config.redact(k) == k and type(v) in (int, float) and math.isfinite(v)}
+
+    def _public_vts(self, root, report):
+        name, mode = report["model_name"], report["mode"]
+        validate_model_name(name)
+        if mode not in ("face", "mouse") or self.config.redact(name) != name:
+            raise ValueError("打包报告无效")
+
+        def url(member):
+            rel = "exports/vts/" + member
+            if local_file(root, rel).is_file():
+                return self._url(root, rel)
+            return None
+
+        textures = {}
+        for member, stats in report["textures"].items():
+            try:
+                local_file(root, f"exports/vts/{name}/{member}")
+            except ValueError:
+                continue
+            if self.config.redact(member) == member:
+                textures[member] = {key: self._numbers(stats[key]) for key in ("before", "after")}
+        return dict(model_name=name, mode=mode, counts=self._numbers(report["counts"]), textures=textures,
+                    warnings=self._messages(report["warnings"]), artifact_errors=self._messages(report["artifact_errors"]),
+                    zip_crc_ok=report.get("zip_crc_ok") if type(report.get("zip_crc_ok")) is bool else None,
+                    file_count=len(report["files"]), zip_url=url(f"{name}_VTS_share.zip"),
+                    icon_url=url(f"{name}/icon.png"), vtube_url=url(f"{name}/{name}.vtube.json"),
+                    preset_urls={key: url(f"_presets/{name}.{key}.vtube.json") for key in ("face", "mouse")})
+
+    def _moc_info(self, root, files):
+        members = sorted(rel for rel in files if rel.startswith("exports/moc3/"))
+        moc = next((rel for rel in members if rel.lower().endswith(".moc3")), None)
+        if not moc:
+            return None
+        info = parse_moc3(local_file(root, moc))
+        result = {k: info[k] for k in ("version", "endian", "is_placeholder", "counts", "canvas")}
+        result.update(errors=self._messages(info["errors"]), warnings=self._messages(info["warnings"]),
+                      texture_bleed=None)
+        for rel in members:
+            if rel.lower().endswith(".model3.json"):
+                refs = json.loads(local_file(root, rel).read_bytes())["FileReferences"]
+                parent = rel.rsplit("/", 1)[0]
+                if refs.get("Textures") and parent + "/" + refs["Moc"] == moc:
+                    texture = local_file(root, parent + "/" + refs["Textures"][0])
+                    if texture.is_file():
+                        result["texture_bleed"] = inspect_texture_bleed(texture, rim_radius=4)
+                    break
+        return result
+
     def snapshot(self, root):
         name = root.name
         result = dict(project_id=name, source=None, jobs=self.records(name)[:20])
@@ -522,6 +607,18 @@ class PanelState:
             except (PermissionError, ValueError, FileNotFoundError):
                 continue  # Exclude private files and temporary writer artifacts.
         result["artifacts"] = list(files.values())
+        # Optional diagnostics must not break the project view on incomplete exports.
+        invalid = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError,
+                   Image.DecompressionBombError)
+        try:
+            result["moc3_info"] = self._moc_info(root, files)
+        except invalid:
+            result["moc3_info"] = None
+        try:
+            report = local_file(root, "exports/vts/_vts_build_report.json")
+            result["vts_package"] = self._public_vts(root, json.loads(report.read_bytes())) if report.is_file() else None
+        except invalid:
+            result["vts_package"] = None
         result["psd"] = {k: files.get(k + ".psd") for k in ("input", "model")}
         if "source.png" in files:
             with Image.open(root / "source.png") as image:
@@ -818,6 +915,7 @@ class PanelState:
                             mouth_outline=opt.mouth_outline, head_strength=opt.head_strength,
                             body_strength=opt.body_strength,
                             render_poses=opt.render_poses, save_project=opt.save_project)
+        vts = dict(package_vts=opt.vts_package, vts_mode=opt.vts_mode, vts_pack_zip=opt.vts_package)
         if action == "rig":
             psd = (optional("model.psd") or optional("input.psd")) if opt.psd_source == "auto" else optional(
                 opt.psd_source + ".psd")
@@ -825,7 +923,7 @@ class PanelState:
                 raise ValueError("请先精修生成或上传 PSD")
             refs["reference_image_path"] = qa_reference(root, psd)
             report = pipeline.run_rig_stage(psd, root, config=rig_cfg, client=mcp, qa=opt.qa,
-                                            qa_config=qa_cfg, **refs,
+                                            qa_config=qa_cfg, **vts, **refs,
                                             qa_client=planner() if opt.qa and opt.use_visual_review else None)
             if any(item.errors for item in report.exports):
                 raise RuntimeError("部分导出失败，请查看建模报告")
@@ -837,5 +935,5 @@ class PanelState:
                 planning["qa_client"] = planner()
         report = pipeline.run_end_to_end_pipeline(
             source, root, client=image_client(), apose=opt.apose, rig=opt.rig, rig_config=rig_cfg,
-            rig_client=mcp, qa=opt.qa, qa_config=qa_cfg, **planning, **images, **refine)
+            rig_client=mcp, qa=opt.qa, qa_config=qa_cfg, **vts, **planning, **images, **refine)
         return report.model_dump(include={"mae_before", "mae_after"})

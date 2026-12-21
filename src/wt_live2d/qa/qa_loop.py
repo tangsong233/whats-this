@@ -296,8 +296,15 @@ def run_qa_loop(out_dir, *, config: QAConfig | None = None, render_paths=None,
                       final_score=final.visual_review.score if final.visual_review else None,
                       rounds=records, contact_sheet_path=str(sheet), html_report_path=str(root / "qa_report.html"),
                       postprocess_mae_after=post.get("mae_after"), summary=summary)
+    audit = post.get("pre_rig_audit")
+    if audit:
+        audit = dict(audit)
+        for key in ("cyan_preview_path", "exposure_map_path"):
+            if audit.get(key) and not Path(audit[key]).is_absolute():
+                audit[key] = Path(postprocess_report_path).resolve().parent / audit[key]
     write_qa_html_report(report, report.html_report_path, reference_image_path=reference_image_path,
-                         heatmap_after_path=heatmap)
+                         heatmap_after_path=heatmap, pre_rig_audit=audit,
+                         layer_diagnostics=post.get("layer_diagnostics"))
     (root / "qa_report.json").write_text(report.model_dump_json(indent=2) + "\n",
                                          encoding="utf-8", newline="\n")
     return report

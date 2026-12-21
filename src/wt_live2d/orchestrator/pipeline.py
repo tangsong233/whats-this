@@ -223,15 +223,38 @@ def run_qa_stage(out_dir, *, endpoint=None, **kwargs):
 def run_rig_stage(psd_path, output_dir, *, config=None, client=None,
                   nine_view_sheet_path=None, extra_edits=None, qa=False,
                   qa_config=None, qa_client=None, reference_image_path=None,
-                  postprocess_report_path=None):
+                  postprocess_report_path=None, package_vts: bool = False, vts_mode: str = "face",
+                  vts_pack_zip: bool = False, vts_name: str | None = None):
     from ..rigging.auto_rigger import rig_connection, run_auto_rig
     from ..rigging.psd2live_mcp import PSD2LiveRigError
     from ..schema.rig import RigConfig
 
     cfg = config or RigConfig()
     options = dict(config=cfg, nine_view_sheet_path=nine_view_sheet_path, extra_edits=extra_edits)
+
+    def finish(rig):
+        if not package_vts or any(item.errors for item in rig.exports):
+            return rig
+        export = next((item for item in rig.exports if item.target == "moc3"), None)
+        if export is None:
+            return rig
+        from ..rigging.vts_packager import package_vts_bundle_atomic_replace, resolve_face_box
+
+        root = Path(output_dir)
+        default = root / "exports" / "moc3"
+        moc_dir = Path(export.output_path).parent if export.output_path else default
+        if not any(moc_dir.glob("*.model3.json")):
+            moc_dir = default
+        ref = next((Path(path) for path in (reference_image_path, Path(psd_path).parent / "model_reference.png",
+                                           root / "model_reference.png") if path and Path(path).is_file()), None)
+        package_vts_bundle_atomic_replace(
+            moc_dir, root / "exports" / "vts", model_name=vts_name or root.resolve().name,
+            mode=vts_mode, reference_image=ref, face_box=resolve_face_box(ref, rig.regions.get("face")),
+            bleed_textures=True, pack_zip=vts_pack_zip)
+        return rig
+
     if not qa:
-        return run_auto_rig(psd_path, output_dir, client=client, **options)
+        return finish(run_auto_rig(psd_path, output_dir, client=client, **options))
     if not cfg.render_poses:
         raise ValueError("--qa requires pose rendering, remove --no-render")
     folder = Path(psd_path).resolve().parent
@@ -251,7 +274,7 @@ def run_rig_stage(psd_path, output_dir, *, config=None, client=None,
             rig.model_dump_json(indent=2) + "\n", encoding="utf-8", newline="\n")
         if not result.passed:
             raise PSD2LiveRigError(f"{result.summary}, see {result.html_report_path}", rig)
-        return rig
+    return finish(rig)
 
 
 def run_end_to_end_pipeline(image_path, output_dir, *, client=None, planner_client=None, mode="preset", intent="",
@@ -260,7 +283,8 @@ def run_end_to_end_pipeline(image_path, output_dir, *, client=None, planner_clie
                             enable_edge_refine=True, enable_face_clean=True,
                             build_psd=True, max_shift=None, canvas_margin=0.0, rebuild_source=False, rig=False,
                             rig_config=None, rig_client=None, qa=False, qa_config=None,
-                            qa_client=None) -> PostprocessReport:
+                            qa_client=None, package_vts: bool = False, vts_mode: str = "face",
+                            vts_pack_zip: bool = False, vts_name: str | None = None) -> PostprocessReport:
     from ..splitters.gemini_client import build_gemini_client_from_env, _close
     from ..splitters.nb3_splitter import convert_to_apose, plan_with_gemini
 
@@ -292,6 +316,8 @@ def run_end_to_end_pipeline(image_path, output_dir, *, client=None, planner_clie
             # The padded QA reference matches the padded PSD canvas.
             qa_reference = root / "model_reference.png" if any(report.canvas_margin_pixels) else image_path
             result = run_rig_stage(report.psd_path, root, config=rig_config, client=rig_client,
+                                   package_vts=package_vts, vts_mode=vts_mode,
+                                   vts_pack_zip=vts_pack_zip, vts_name=vts_name,
                                    qa=qa, qa_config=qa_config, qa_client=planner if qa_client is None else qa_client,
                                    reference_image_path=qa_reference, postprocess_report_path=root / "postprocess_report.json",
                                    nine_view_sheet_path=split.nine_view.sheet_path if split.nine_view else None)

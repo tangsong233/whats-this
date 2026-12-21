@@ -77,6 +77,7 @@
           <label data-for="run"><input name="rig" type="checkbox" checked>连接 PSD2Live 建模</label>
           <label data-for="rig">PSD 来源<select name="psd_source"><option value="auto">自动 · 优先精修版</option><option value="model">model.psd</option><option value="input">input.psd</option></select></label>
           <div id="rigOptions" class="stack">
+            <label><input name="vts_package" type="checkbox">导出后自动加固并打包 VTS (.zip)</label>
             <small class="warning">导入会丢弃 PSD2Live 未保存的编辑，请先保存当前工程。</small>
             <label>修改器<select name="modifiers"><option>recommended</option><option>minimal</option><option>default</option><option>full</option><option>empty</option></select></label>
             <label>后发模式<select name="back_hair_mode">
@@ -190,6 +191,18 @@
     </div></section>
     <section role="tabpanel" id="rig" hidden="until-found"><div class="pane">
       <h2>PSD2Live 绑定与导出</h2><p id="binding"></p><div id="exports"></div><div id="loss"></div>
+      <section id="vtsBox" aria-labelledby="vtsTitle">
+        <h2 id="vtsTitle">VTube Studio 一键加固与导出</h2>
+        <p id="moc3Status"></p>
+        <div class="vts-controls">
+          <label>驱动模式<select id="vtsMode"><option value="face">面捕</option><option value="mouse">鼠标</option></select></label>
+          <label>模型名称<input id="vtsName" placeholder="默认使用项目名"></label>
+          <button type="button" id="packVts" disabled>加固并打包</button>
+          <a id="vtsZip" class="link" hidden download>下载 ZIP</a>
+        </div>
+        <p id="vtsStatus" role="status"></p>
+        <div id="vtsPreview"></div>
+      </section>
       <div class="row"><h2 id="verdict">多姿态质检</h2><div id="report"></div></div>
       <div id="contact"></div><div id="metrics"></div><h2>修复与回滚时间线</h2><ol id="timeline"></ol>
     </div></section>

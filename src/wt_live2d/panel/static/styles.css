@@ -219,3 +219,17 @@ dialog::backdrop { background: rgb(10 14 20 / 55%); }
 @media (max-width: 350px) {
   #nineSlots { grid-template-columns: minmax(0,1fr); }
 }
+#vtsBox {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0;
+  border: 1px solid var(--line); padding: 16px; border-radius: 8px;
+  background: var(--paper); overflow-wrap: anywhere;
+}
+#vtsBox .vts-controls, #vtsPreview { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+#vtsBox label { display: grid; gap: 4px; min-width: 0; flex: 1 1 10rem; }
+#vtsBox input, #vtsBox select { width: 100%; }
+#vtsBox .vts-controls { align-items: end; }
+#vtsPreview:empty { display: none; }
+#vtsPreview img { width: 72px; height: 72px; border-radius: 12px; border: 1px solid var(--line); }
+#vtsPreview small { flex-basis: 100%; }
+#vtsStatus, #moc3Status { color: var(--muted); }
+.qa-document table { overflow-wrap: anywhere; }

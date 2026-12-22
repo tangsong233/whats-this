@@ -34,3 +34,5 @@ build/
 .ruff_cache/
 work/
 outputs/
+AGENTS.md
+GEMINI.md

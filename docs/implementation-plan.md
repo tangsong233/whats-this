@@ -1,7 +1,7 @@
 # 一图转 Live2D 天花板画质整合实施方案（借用优先 + 精准自研）
 
 > 制定日期：2026-12-14（UTC+8）  
-> 目标工作区：`D:\WHATS THIS`（私有仓库 `tangsong233/whats-this`）  
+> 目标工作区：`WHATS THIS`（公开仓库 `tangsong233/whats-this`）  
 > 核心原则：**能直接借用或集成的成熟轮子绝不重写；只把各家缺失的画质短板与端到端胶水精准自研补齐；所有外部工具与开源许可边界清晰隔离。**
 
 ---
@@ -15,7 +15,7 @@
 | 1. 59 层高可动规划提示词 + Nano Banana 3 分件 + 黑白底扣图 | **直接借用改造** | `sayaka-aiart/Live2D-Parts-Splitter`（`live2d_prompts.md`、`generate_with_api.py`、`psd_exporter.py`、`gui/`） | **MIT**（保留原版权声明，纳入独立子模块/适配层） | 仅 5 个核心文件，已用新版官方 `google-genai` SDK，自带正面 A-Pose、59 层高可动拆法、先扣前发再补后发、4 区域 1:1 裁切与本地 Web 审图界面 |
 | 2. 软遮罩去白边 + 闭眼脸清理 + Cubism 兼容 PSD 写出 | **直接借用改造** | `Kota-Ohno/seethrough-live2d-pipeline`（`refine_edges.py`、`clean_face.py`、`agpsd_build.mjs`） | **MIT**（保留原版权声明，按统一契约封装） | 专门解决 AI 拆件发丝白边、闭眼残影以及 `ag-psd` 写 PSD 兼容 Cubism/混合模式的问题 |
 | 3. 本地离线拆件兜底（可选混合模式） | **外部可选调用** | `shitagaki-lab/see-through` | **Apache-2.0**（独立 Python 环境，按需安装；本机 RTX 5070 需 PyTorch cu128+） | SIGGRAPH 2026 开源模型，单图免 API 费拆 23 层，适合做「本地大件初拆 + 云端 NB3 精拆五官发丝」省额度混跑 |
-| 4. 自动绑定、网格、物理、渲染与 `.cmo3`/`.moc3` 导出 | **外部独立工具（零改源码）** | `tsunehimatoi/psd2live` v3.13.2（Win x64 便携版约 152MB，含 ffmpeg） | **GPL-3.0**（仅作为本机独立可执行程序安装，通过 `http://127.0.0.1:23871/mcp` Streamable HTTP 通信，彻底隔离协议传染） | 免装 Cubism Editor 直接导 `.cmo3` / `.moc3` 与损失报告；自带完整本地 MCP、Git 分支试跑/回滚、九点转头、2D 布料发丝物理和 Cubism Native 对照预览 |
+| 4. 自动绑定、网格、物理、渲染与 `.cmo3`/`.moc3` 导出 | **外部独立工具（零改源码）** | `tsunehimatoi/psd2live` v3.13.2（Win x64 便携版约 152MB，含 ffmpeg） | **GPL-3.0**（仅作为本机独立可执行程序安装，通过 本机 MCP 端点 Streamable HTTP 通信，彻底隔离协议传染） | 免装 Cubism Editor 直接导 `.cmo3` / `.moc3` 与损失报告；自带完整本地 MCP、Git 分支试跑/回滚、九点转头、2D 布料发丝物理和 Cubism Native 对照预览 |
 | 5. 商业级官方编辑器精修（后续可选） | **无代码预留** | Live2D Cubism Editor 5.3.05 + `turboism/Turboism` | AGPL-3.0（外部独立软件，靠标准 `.cmo3` 文件无缝交接） | 本机目前未装 Cubism；日后装好后直接打开产出的 `.cmo3` 即可，不影响当前闭环 |
 | 6. 统一编排、断点续跑与项目状态机 | **自研** | `src/wt_live2d/orchestrator/` | 自有代码 | 现有项目各自为政，需统一管理输入、规划 JSON、分步缓存、单层重绘、API 成本估算与端到端 CLI |
 | 7. 前景优先坐标对齐 + 可见区原色回填 + 差异热力图 | **自研** | `src/wt_live2d/postprocess/pixel_restorer.py` | 自有代码（**绝不复制无许可证仓库 `Live2D-AutoRig` 源码**） | `Live2D-Parts-Splitter` 缺少原色回填；必须独立实现前景优先 2–8px 纠偏 + 顶层遮挡掩码保护 + 非替换表情层原色回填，守住原画笔触 |
@@ -52,12 +52,12 @@ flowchart LR
 
 ---
 
-## 3. 目标仓库目录设计（`D:\WHATS THIS`）
+## 3. 目标仓库目录设计（`WHATS THIS`）
 
 严格遵循 `AGENTS.md`（UTF-8 无 BOM、LF 换行、不在仓内遗留临时文件与硬编码密钥）：
 
 ```text
-D:\WHATS THIS\
+whats-this/
 ├── docs\
 │   ├── STATUS.md                       # 哈基米维护的项目账本与决策记录
 │   ├── live2d-ai-ecosystem-survey.md   # 同类项目实测调研
@@ -110,7 +110,7 @@ D:\WHATS THIS\
 3. **PSD2Live 外部程序（Phase 3 实机联调时安装）**：
    - 文件：`PSD2Live-3.13.2-windows-x64-portable-ffmpeg.zip`（约 **152 MB**，便携解压版，不改系统服务/注册表）
    - 来源：GitHub `https://github.com/tsunehimatoi/psd2live/releases/tag/v3.13.2`
-   - 放至仓外目录（如 `C:\Tools\PSD2Live`），通过 `.env` 里的 `PSD2LIVE_MCP_ENDPOINT` / `PSD2LIVE_MCP_TOKEN` 连接。
+   - 放至仓外目录（如 （本机路径略）），通过 `.env` 里的 `PSD2LIVE_MCP_ENDPOINT` / `PSD2LIVE_MCP_TOKEN` 连接。
 4. **本地 See-through（可选，暂不强制安装）**：需要独立 Python 环境 + PyTorch cu128+（适配本机 RTX 5070 Blackwell `sm_120`）+ HuggingFace SDXL/SAM/Marigold 权重（十余 GB）。Phase 2 先做好外部适配器契约，主人需要离线混跑时再单独装。
 
 ---

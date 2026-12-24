@@ -1,7 +1,7 @@
 # 天花板画质方案：一图转 Live2D 六段融合架构
 
 > 拟定日期：2026-12-14（UTC+8）  
-> 适用仓库：`D:\WHATS THIS`（私有仓库 `tangsong233/whats-this`）  
+> 适用仓库：`WHATS THIS`（公开仓库 `tangsong233/whats-this`）  
 > 目标：在 2026 年底现有开源与模型生态下，做到**视觉还原度、可动精细度、立体转头自然度与零翻折稳定性**四项综合效果最高，且直接产出标准 `.cmo3`（可进官方 Cubism 精修）与 `.moc3`（可直接进 VTube Studio）。
 
 ---
@@ -49,7 +49,7 @@ flowchart TD
 ## 3. 核心工程设计与协议合规边界
 
 1. **许可隔离干净**：
-   - 本仓库（`D:\WHATS THIS`）只保留自有编排器、图像精修算法、规划协议与 MCP 客户端代码；
+   - 本仓库（`WHATS THIS`）只保留自有编排器、图像精修算法、规划协议与 MCP 客户端代码；
    - `Live2D-Parts-Splitter`、`seethrough-live2d-pipeline` 均为 MIT 协议；
    - `PSD2Live` 为 GPL-3.0，本仓库**不静态链接、不内嵌其源码**，仅通过外部独立可执行文件与本地 MCP / CLI 协议调用（用户按需安装 `PSD2Live` 发行版即可）；
    - `Live2D-AutoRig` 无开源许可证，仅独立实现行业通用的「规划 JSON → 像素回填 → 帧级质检」思路，**绝不复制其源码**。
@@ -61,7 +61,7 @@ flowchart TD
 
 ---
 
-## 4. 分期落地里程碑（面向 `D:\WHATS THIS` 双 Agent 开发）
+## 4. 分期落地里程碑（面向 `WHATS THIS` 双 Agent 开发）
 
 | 期数 | 交付目标 | 关键验收标准（可自动化复测） |
 | --- | --- | --- |
